@@ -3,6 +3,7 @@ from django.contrib.auth import authenticate, get_user_model
 from django.contrib.auth.models import Group
 from django.core.validators import RegexValidator
 from django.db import transaction
+from django.utils.text import slugify
 from phonenumber_field.serializerfields import PhoneNumberField
 from rest_framework import serializers
 from backend.apps.venues.models import Venue, PitchSchedule, Image, Pitch
@@ -22,11 +23,12 @@ class CreateVenueSerializer(serializers.ModelSerializer):
 
     class Meta:
         model=Venue
-        fields = ["venue_name", "description",
+        fields = ["id", "slug", "venue_name", "description",
         "address", "phone",
         "facilities", "rules", 
         "cancellation_policy",
-        "is_active"] 
+        "is_active"]
+        read_only_fields = ["id", "slug"]
 
     def validate(self, attrs):
         """
@@ -43,7 +45,15 @@ class CreateVenueSerializer(serializers.ModelSerializer):
         Create a venue and assign the authenticated user as its manager.
         """
         user = self.context["request"].user
-        return Venue.objects.create(manager=user, **validated_data)
+
+        base_slug = slugify(validated_data["venue_name"]) or "venue"
+        slug = base_slug
+        suffix = 2
+        while Venue.objects.filter(slug=slug).exists():
+            slug = f"{base_slug}-{suffix}"
+            suffix += 1
+
+        return Venue.objects.create(manager=user, slug=slug, **validated_data)
 
         
             
@@ -57,7 +67,7 @@ class ListVenueSerializer(serializers.ModelSerializer):
     """
     class Meta:
         model = Venue
-        fields = ["venue_name", "description", "address"
+        fields = ["id", "slug", "venue_name", "description", "address"
         ,"phone","facilities","rules","cancellation_policy"
         ,"created_at"
         ]
@@ -122,17 +132,24 @@ class PitchSerializer(serializers.ModelSerializer):
         both within the request payload and against existing database records.
     """
     schedules = PitchScheduleSerializer(many=True)
+    venue_id = serializers.IntegerField(read_only=True)
 
     class Meta:
         model = Pitch
         fields = [
+            "id",
             "venue",
+            "venue_id",
             "pitch_name",
             "sport_type",
             "surface_type",
             "capacity",
             "price_per_hour",
             "weekend_price",
+            "has_lighting",
+            "has_changing_room",
+            "has_parking",
+            "has_cafeteria",
             "schedules",
         ]
         extra_kwargs = {
@@ -185,12 +202,14 @@ class PitchRetrieveSerializer(serializers.ModelSerializer):
         for read-only detailed views.
     """
     venue_name = serializers.CharField(source='venue.venue_name', read_only=True)
+    venue_id = serializers.IntegerField(read_only=True)
+    schedules = PitchScheduleSerializer(many=True, read_only=True)
     class Meta:
         model  = Pitch
         fields = [
-        'pitch_name', 'sport_type', 'price_per_hour',
+        'id', 'pitch_name', 'sport_type', 'price_per_hour', "weekend_price",
         "surface_type","capacity","has_lighting","has_changing_room",
-        "has_parking","has_cafeteria","updated_at","venue_name"
+        "has_parking","has_cafeteria","schedules","updated_at","venue_id","venue_name"
         ]
 
 
@@ -202,10 +221,13 @@ class PitchListSerializer(serializers.ModelSerializer):
         basic attributes and the related venue name.
     """
     venue_name = serializers.CharField(source='venue.venue_name', read_only=True)
+    venue_id = serializers.IntegerField(read_only=True)
     
     class Meta:
         model = Pitch
         fields = [
+            'id',
+            'venue_id',
             'pitch_name',
             'sport_type',
             'surface_type',

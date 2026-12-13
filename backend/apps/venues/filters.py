@@ -12,6 +12,7 @@ class Pitchfilter(django_filters.FilterSet):
     class Meta:
         model = Pitch
         fields = {
+            "venue":["exact"],
             "sport_type":["exact"],
             "surface_type":["exact"],
             "has_lighting":["exact"],

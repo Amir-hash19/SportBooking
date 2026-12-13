@@ -1,8 +1,6 @@
 import logging
 
 from django.db import IntegrityError
-from django.utils.decorators import method_decorator
-from django.views.decorators.cache import cache_page
 from django_filters.rest_framework import DjangoFilterBackend
 from rest_framework import filters, status
 from rest_framework.generics import (
@@ -223,9 +221,13 @@ class LoginView(APIView):
                     "access": str(refresh.access_token),
                     "refresh": str(refresh),
                     "user": {
-                        "email": str(user.phone_number),
+                        "id": user.id,
                         "name": user.name,
                         "last_name": user.last_name,
+                        "phone_number": str(user.phone_number),
+                        "email": user.email,
+                        "is_super_admin": user.is_superuser,
+                        "is_complex_manager": user.is_complex_manager,
                     },
                 },
             },
@@ -335,7 +337,6 @@ class SubmitComplexManagerRequestView(APIView):
         )
 
 
-@method_decorator(cache_page(60 * 15), name="dispatch")
 class UserListView(ListAPIView):
     """
         api will return a list of users with their profiles for admin
@@ -385,6 +386,7 @@ class UserListView(ListAPIView):
             "national_id",
             "is_complex_manager",
             "is_staff",
+            "is_superuser",
             "date_created",
             "profile__avatar",
             "profile__address",
@@ -614,7 +616,6 @@ class ReviewUserManagerRequestView(UpdateAPIView):
 
 
 
-@method_decorator(cache_page(60 * 15), name="dispatch")
 class ListUserRequestManagerView(ListAPIView):
     """
         api will return a list of users request whoam want to be a complex manager for admin

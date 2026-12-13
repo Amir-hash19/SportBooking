@@ -3,10 +3,12 @@ from django.contrib.auth import authenticate, get_user_model
 from django.contrib.auth.models import Group
 from django.core.validators import RegexValidator
 from django.db import transaction
+from django.utils import timezone
 from phonenumber_field.serializerfields import PhoneNumberField
 from rest_framework import serializers
 
 from backend.apps.accounts.models import ComplexManagerRequest, UserAccount, Profile
+from backend.apps.notifications.models import Notification
 
 from .models import Profile, UserAccount
 from .signals import SUPER_ADMIN_GROUP
@@ -202,12 +204,28 @@ class CreateComplexManagerRequestSerializer(serializers.ModelSerializer):
         return attrs
 
     def create(self, validated_data):
-        return ComplexManagerRequest.objects.create(user=self.context["request"].user)
+        user = self.context["request"].user
+        existing = ComplexManagerRequest.objects.filter(user=user).first()
+
+        if existing:
+            if existing.status != ComplexManagerRequest.Status.REJECTED:
+                raise serializers.ValidationError("You already have a request")
+
+            existing.status = ComplexManagerRequest.Status.PENDING
+            existing.review_note = ""
+            existing.reviewed_by = None
+            existing.reviewed_at = None
+            existing.save()
+            return existing
+
+        return ComplexManagerRequest.objects.create(user=user)
 
 
 
 class ProfileUserSerializer(serializers.ModelSerializer):
-    gender = serializers.CharField(source="get_gender_display", read_only=True)
+    gender = serializers.ChoiceField(choices=Profile.GENDER_TYPE, required=False)
+    gender_display = serializers.CharField(source="get_gender_display", read_only=True)
+
     class Meta:
         model = Profile
         fields = [
@@ -215,6 +233,7 @@ class ProfileUserSerializer(serializers.ModelSerializer):
             "birth_date",
             "address",
             "gender",
+            "gender_display",
             "second_number",
             "sport_fame",
             "medical_fame",
@@ -227,20 +246,27 @@ class ListUserSerializer(serializers.ModelSerializer):
     """
         Serializer for retrieving and updating user account with nested profile.
         Handles partial profile update separately if profile data is provided.
-        Exposes name, last name, phone, email, date created, and profile fields.
+        Exposes name, last name, phone, email, date created, role flags, and profile fields.
     """
     profile = ProfileUserSerializer(required=False)
+    is_super_admin = serializers.BooleanField(source="is_superuser", read_only=True)
 
     class Meta:
         model = UserAccount
         fields = [
+            "id",
             "name",
             "last_name",
             "phone_number",
             "email",
+            "is_complex_manager",
+            "is_super_admin",
             "date_created",
             "profile",
         ]
+        extra_kwargs = {
+            "is_complex_manager": {"read_only": True},
+        }
 
     def update(self, instance, validated_data):
         profile_data = validated_data.pop("profile", None)
@@ -325,7 +351,25 @@ class ReviewUserManagerRequestSerializer(serializers.ModelSerializer):
         instance.status = validated_data.get("status", instance.status)
         instance.review_note = validated_data.get("review_note", instance.review_note)
         instance.reviewed_by = self.context["request"].user
+        instance.reviewed_at = timezone.now()
         instance.save()
+
+        user = instance.user
+        if instance.status == ComplexManagerRequest.Status.APPROVED:
+            user.is_complex_manager = True
+            user.save(update_fields=["is_complex_manager", "is_staff"])
+
+        Notification.objects.create(
+            user=user,
+            title="Manager request reviewed",
+            message=(
+                "Your complex manager request was "
+                f"{instance.get_status_display().lower()}."
+            ),
+            notification_type=Notification.NotificationType.SYSTEM_ALERT,
+            link="",
+        )
+
         return instance
 
 
@@ -351,7 +395,7 @@ class UserRequestManagerSerializer(serializers.ModelSerializer):
     class Meta:
         model = ComplexManagerRequest
         fields = [
-        "status", "user",
+        "id", "status", "user",
         "review_note", 
         "reviewed_at", "created_at","reviewed_by"
         ]
