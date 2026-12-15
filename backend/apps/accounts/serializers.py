@@ -8,6 +8,7 @@ from phonenumber_field.serializerfields import PhoneNumberField
 from rest_framework import serializers
 
 from backend.apps.accounts.models import ComplexManagerRequest, UserAccount, Profile
+from backend.apps.bookings.serializers import BookingDetailSerializer
 from backend.apps.notifications.models import Notification
 
 from .models import Profile, UserAccount
@@ -16,6 +17,12 @@ from .signals import SUPER_ADMIN_GROUP
 User = get_user_model()
 
 SUPER_ADMIN_GROUP = "SuperAdmin"
+MAX_AVATAR_SIZE = 5 * 1024 * 1024
+
+
+def validate_avatar_size(value):
+    if value.size > MAX_AVATAR_SIZE:
+        raise serializers.ValidationError("Avatar image must be smaller than 5 MB.")
 
 
 
@@ -223,8 +230,15 @@ class CreateComplexManagerRequestSerializer(serializers.ModelSerializer):
 
 
 class ProfileUserSerializer(serializers.ModelSerializer):
+    avatar = serializers.ImageField(
+        required=False,
+        allow_null=True,
+        use_url=True,
+        validators=[validate_avatar_size],
+    )
     gender = serializers.ChoiceField(choices=Profile.GENDER_TYPE, required=False)
     gender_display = serializers.CharField(source="get_gender_display", read_only=True)
+    is_complete = serializers.BooleanField(read_only=True)
 
     class Meta:
         model = Profile
@@ -234,6 +248,7 @@ class ProfileUserSerializer(serializers.ModelSerializer):
             "address",
             "gender",
             "gender_display",
+            "is_complete",
             "second_number",
             "sport_fame",
             "medical_fame",
@@ -249,6 +264,13 @@ class ListUserSerializer(serializers.ModelSerializer):
         Exposes name, last name, phone, email, date created, role flags, and profile fields.
     """
     profile = ProfileUserSerializer(required=False)
+    avatar = serializers.ImageField(
+        write_only=True,
+        required=False,
+        allow_null=True,
+        validators=[validate_avatar_size],
+    )
+    full_name = serializers.SerializerMethodField()
     is_super_admin = serializers.BooleanField(source="is_superuser", read_only=True)
 
     class Meta:
@@ -257,6 +279,8 @@ class ListUserSerializer(serializers.ModelSerializer):
             "id",
             "name",
             "last_name",
+            "full_name",
+            "avatar",
             "phone_number",
             "email",
             "is_complex_manager",
@@ -268,19 +292,33 @@ class ListUserSerializer(serializers.ModelSerializer):
             "is_complex_manager": {"read_only": True},
         }
 
+    def get_full_name(self, obj):
+        return f"{obj.name} {obj.last_name}".strip()
+
+    def to_internal_value(self, data):
+        profile_field = self.fields.get("profile")
+        if profile_field is not None and self.instance is not None:
+            profile_field.instance = self.instance.profile
+        return super().to_internal_value(data)
+
     def update(self, instance, validated_data):
         profile_data = validated_data.pop("profile", None)
+        avatar_provided = "avatar" in validated_data
+        avatar = validated_data.pop("avatar", None)
 
         for attr, value in validated_data.items():
             setattr(instance, attr, value)
 
         instance.save()
 
-        if profile_data:
+        if profile_data or avatar_provided:
             profile = instance.profile
 
-            for attr, value in profile_data.items():
+            for attr, value in (profile_data or {}).items():
                 setattr(profile, attr, value)
+
+            if avatar_provided:
+                profile.avatar = avatar
 
             profile.save()
 
@@ -399,3 +437,17 @@ class UserRequestManagerSerializer(serializers.ModelSerializer):
         "review_note", 
         "reviewed_at", "created_at","reviewed_by"
         ]
+
+
+class DashboardStatsSerializer(serializers.Serializer):
+    """Read-only dashboard counters aggregated for the authenticated user."""
+
+    total_bookings = serializers.IntegerField()
+    pending_bookings = serializers.IntegerField()
+    confirmed_bookings = serializers.IntegerField()
+    cancelled_bookings = serializers.IntegerField()
+    expired_bookings = serializers.IntegerField()
+    upcoming_bookings = serializers.IntegerField()
+    next_upcoming_booking = BookingDetailSerializer(read_only=True, allow_null=True)
+    total_paid = serializers.DecimalField(max_digits=15, decimal_places=0)
+    unread_notifications_count = serializers.IntegerField()

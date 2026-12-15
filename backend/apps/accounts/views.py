@@ -1,6 +1,8 @@
 import logging
 
 from django.db import IntegrityError
+from django.db.models import Count, OuterRef, Q, Subquery, Sum
+from django.utils import timezone
 from django_filters.rest_framework import DjangoFilterBackend
 from rest_framework import filters, status
 from rest_framework.generics import (
@@ -13,6 +15,10 @@ from rest_framework.permissions import AllowAny, IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.views import APIView
 from rest_framework_simplejwt.tokens import RefreshToken, TokenError
+
+from backend.apps.bookings.models import Booking
+from backend.apps.notifications.models import Notification
+from backend.apps.venues.models import Image as PitchImage
 
 from . import serializers
 from .filters import UserFilter, ComplexManagerRequestFilter
@@ -415,6 +421,53 @@ class DetailUserAccount(RetrieveAPIView):
     def get_object(self):
         return UserAccount.objects.select_related("profile").get(
             pk=self.request.user.pk
+        )
+
+
+class DashboardStatsView(APIView):
+    """Aggregate dashboard counters for the authenticated user only."""
+
+    permission_classes = [IsAuthenticated]
+    throttle_classes = [UserListThrottle]
+
+    @extend_schema(
+        summary="get current user dashboard statistics",
+        responses=serializers.DashboardStatsSerializer,
+    )
+    def get(self, request):
+        upcoming = Q(
+            booking_date__gte=timezone.localdate(),
+            status__in=["pending", "confirmed"],
+        )
+        stats = Booking.objects.filter(user=request.user).aggregate(
+            total_bookings=Count("id"),
+            pending_bookings=Count("id", filter=Q(status="pending")),
+            confirmed_bookings=Count("id", filter=Q(status="confirmed")),
+            cancelled_bookings=Count("id", filter=Q(status="cancelled")),
+            expired_bookings=Count("id", filter=Q(status="expired")),
+            upcoming_bookings=Count("id", filter=upcoming),
+            total_paid=Sum("payment__amount", filter=Q(payment__status="success")),
+        )
+        stats["total_paid"] = stats["total_paid"] or 0
+        first_image = PitchImage.objects.filter(pitch=OuterRef("pitch")).order_by(
+            "uploaded_at"
+        ).values("image")[:1]
+        stats["next_upcoming_booking"] = (
+            Booking.objects.select_related("pitch__venue", "payment")
+            .annotate(_venue_image_name=Subquery(first_image))
+            .filter(user=request.user)
+            .filter(upcoming)
+            .order_by("booking_date", "start_time", "id")
+            .first()
+        )
+        stats["unread_notifications_count"] = Notification.objects.filter(
+            user=request.user, is_read=False
+        ).count()
+
+        return Response(
+            serializers.DashboardStatsSerializer(
+                stats, context={"request": request}
+            ).data
         )
 
 

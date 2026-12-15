@@ -20,6 +20,11 @@ urlpatterns = [
     ),
     path("user/list/", views.UserListView.as_view(), name="list_user"),
     path("user/me/", views.DetailUserAccount.as_view(), name="get_user"),
+    path(
+        "user/dashboard/stats/",
+        views.DashboardStatsView.as_view(),
+        name="user-dashboard-stats",
+    ),
     path("user/update/", views.EditUserProfileView.as_view(), name="update_user"),
     path("user/logout/", views.LogOutView.as_view(), name="logout_user"),
     path(

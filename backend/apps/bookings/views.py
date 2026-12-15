@@ -101,11 +101,29 @@ class BookingListCreateView(ListCreateAPIView):
     """
     permission_classes = [IsAuthenticated]
     pagination_class = BookingPagination
+    ordering = ["-created_at"]
+    ordering_fields = [
+        "booking_date",
+        "start_time",
+        "end_time",
+        "created_at",
+        "status",
+        "total_price",
+        "pitch",
+        "pitch__pitch_name",
+        "pitch__sport_type",
+        "pitch__venue__venue_name",
+        "payment__status",
+        "payment__amount",
+    ]
 
     def get_queryset(self):
-        queryset = Booking.objects.select_related("pitch__venue").filter(
-            user=self.request.user
-        ).order_by("-created_at")
+        queryset = (
+            Booking.objects.select_related("pitch__venue", "payment")
+            .prefetch_related("pitch__images")
+            .filter(user=self.request.user)
+            .order_by("-created_at")
+        )
 
         status_param = self.request.query_params.get("status")
         if status_param in dict(Booking.STATUS_CHOICES):
@@ -149,7 +167,7 @@ class BookingListCreateView(ListCreateAPIView):
             )
 
         return Response(
-            BookingDetailSerializer(booking).data,
+            BookingDetailSerializer(booking, context={"request": request}).data,
             status=status.HTTP_201_CREATED
         )
 
@@ -160,8 +178,10 @@ class BookingDetailView(RetrieveAPIView):
     serializer_class = BookingDetailSerializer
 
     def get_queryset(self):
-        return Booking.objects.select_related("pitch__venue").filter(
-            user=self.request.user
+        return (
+            Booking.objects.select_related("pitch__venue", "payment")
+            .prefetch_related("pitch__images")
+            .filter(user=self.request.user)
         )
 
 
@@ -183,7 +203,9 @@ class BookingCancelView(APIView):
         except ValueError as e:
             return Response({"detail": str(e)}, status=status.HTTP_409_CONFLICT)
 
-        return Response(BookingDetailSerializer(booking).data)
+        return Response(
+            BookingDetailSerializer(booking, context={"request": request}).data
+        )
     
 
 class BookingPayView(APIView):

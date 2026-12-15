@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react'
 import { ArrowUpRight, LogOut, Menu, X } from 'lucide-react'
+import { NavLink } from 'react-router-dom'
 
 import { navLinks } from '../../data/landing'
 import { useAuth } from '../../lib/auth/authContext'
@@ -74,6 +75,19 @@ export function Navbar() {
                 <span className="absolute -bottom-1.5 left-0 h-px w-full origin-left scale-x-0 bg-moss transition-transform duration-300 group-hover:scale-x-100" />
               </a>
             ))}
+            {status === 'authenticated' ? (
+              <NavLink
+                to="/dashboard"
+                className={({ isActive }) =>
+                  `group relative text-sm font-medium transition-colors ${
+                    isActive ? 'text-moss' : 'text-ink/65 hover:text-ink'
+                  }`
+                }
+              >
+                Dashboard
+                <span className="absolute -bottom-1.5 left-0 h-px w-full origin-left scale-x-0 bg-moss transition-transform duration-300 group-hover:scale-x-100" />
+              </NavLink>
+            ) : null}
           </nav>
 
           <div className="hidden items-center gap-2 lg:flex">
@@ -145,6 +159,21 @@ export function Navbar() {
                 {link.label}
               </a>
             ))}
+            {status === 'authenticated' ? (
+              <NavLink
+                to="/dashboard"
+                onClick={closeMenu}
+                className={({ isActive }) =>
+                  `rounded-xl px-3 py-3 text-base font-medium transition-colors ${
+                    isActive
+                      ? 'bg-moss/10 text-moss'
+                      : 'text-ink/80 hover:bg-ink/5 hover:text-ink'
+                  }`
+                }
+              >
+                Dashboard
+              </NavLink>
+            ) : null}
           </nav>
           <div className="mt-4 grid grid-cols-2 gap-3">
             {status === 'authenticated' && user ? (
