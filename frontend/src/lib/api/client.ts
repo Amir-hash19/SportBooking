@@ -306,7 +306,8 @@ async function performRequest<T>(
   const accessTokenUsed = auth ? getAccessToken() : null
   const requestHeaders = new Headers(headers)
   requestHeaders.set('Accept', 'application/json')
-  if (body !== undefined) {
+  const isFormData = typeof FormData !== 'undefined' && body instanceof FormData
+  if (body !== undefined && !isFormData) {
     requestHeaders.set('Content-Type', 'application/json')
   }
   if (accessTokenUsed) {
@@ -319,7 +320,12 @@ async function performRequest<T>(
     response = await fetch(`${API_BASE_URL}${path.startsWith('/') ? path : `/${path}`}`, {
       method,
       headers: requestHeaders,
-      body: body === undefined ? undefined : JSON.stringify(body),
+      body:
+        body === undefined
+          ? undefined
+          : isFormData
+            ? (body as BodyInit)
+            : JSON.stringify(body),
       signal,
     })
   } catch (error) {

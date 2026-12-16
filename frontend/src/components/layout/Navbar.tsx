@@ -76,17 +76,30 @@ export function Navbar() {
               </a>
             ))}
             {status === 'authenticated' ? (
-              <NavLink
-                to="/dashboard"
-                className={({ isActive }) =>
-                  `group relative text-sm font-medium transition-colors ${
-                    isActive ? 'text-moss' : 'text-ink/65 hover:text-ink'
-                  }`
-                }
-              >
-                Dashboard
-                <span className="absolute -bottom-1.5 left-0 h-px w-full origin-left scale-x-0 bg-moss transition-transform duration-300 group-hover:scale-x-100" />
-              </NavLink>
+              <>
+                <NavLink
+                  to="/dashboard"
+                  className={({ isActive }) =>
+                    `group relative text-sm font-medium transition-colors ${
+                      isActive ? 'text-moss' : 'text-ink/65 hover:text-ink'
+                    }`
+                  }
+                >
+                  Dashboard
+                  <span className="absolute -bottom-1.5 left-0 h-px w-full origin-left scale-x-0 bg-moss transition-transform duration-300 group-hover:scale-x-100" />
+                </NavLink>
+                <NavLink
+                  to="/profile"
+                  className={({ isActive }) =>
+                    `group relative text-sm font-medium transition-colors ${
+                      isActive ? 'text-moss' : 'text-ink/65 hover:text-ink'
+                    }`
+                  }
+                >
+                  Profile
+                  <span className="absolute -bottom-1.5 left-0 h-px w-full origin-left scale-x-0 bg-moss transition-transform duration-300 group-hover:scale-x-100" />
+                </NavLink>
+              </>
             ) : null}
           </nav>
 
@@ -160,19 +173,34 @@ export function Navbar() {
               </a>
             ))}
             {status === 'authenticated' ? (
-              <NavLink
-                to="/dashboard"
-                onClick={closeMenu}
-                className={({ isActive }) =>
-                  `rounded-xl px-3 py-3 text-base font-medium transition-colors ${
-                    isActive
-                      ? 'bg-moss/10 text-moss'
-                      : 'text-ink/80 hover:bg-ink/5 hover:text-ink'
-                  }`
-                }
-              >
-                Dashboard
-              </NavLink>
+              <>
+                <NavLink
+                  to="/dashboard"
+                  onClick={closeMenu}
+                  className={({ isActive }) =>
+                    `rounded-xl px-3 py-3 text-base font-medium transition-colors ${
+                      isActive
+                        ? 'bg-moss/10 text-moss'
+                        : 'text-ink/80 hover:bg-ink/5 hover:text-ink'
+                    }`
+                  }
+                >
+                  Dashboard
+                </NavLink>
+                <NavLink
+                  to="/profile"
+                  onClick={closeMenu}
+                  className={({ isActive }) =>
+                    `rounded-xl px-3 py-3 text-base font-medium transition-colors ${
+                      isActive
+                        ? 'bg-moss/10 text-moss'
+                        : 'text-ink/80 hover:bg-ink/5 hover:text-ink'
+                    }`
+                  }
+                >
+                  Profile
+                </NavLink>
+              </>
             ) : null}
           </nav>
           <div className="mt-4 grid grid-cols-2 gap-3">

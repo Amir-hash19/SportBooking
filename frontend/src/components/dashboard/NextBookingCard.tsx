@@ -159,8 +159,8 @@ export function NextBookingCard({
             />
           </div>
 
-          <ButtonLink href="/bookings" variant="outline" className="mt-6 w-full sm:w-auto">
-            View booking history
+          <ButtonLink href={`/bookings/${booking.id}`} variant="outline" className="mt-6 w-full sm:w-auto">
+            View booking details
             <ArrowRight className="size-4" aria-hidden="true" />
           </ButtonLink>
         </div>
