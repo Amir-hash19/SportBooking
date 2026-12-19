@@ -5,6 +5,7 @@ import type { ChangeEvent, FormEvent, ReactNode } from 'react'
 import { FormAlert } from '../components/auth/FormAlert'
 import { FormField } from '../components/auth/FormField'
 import { PasswordField } from '../components/auth/PasswordField'
+import { ManagerApplicationSection } from '../components/profile/ManagerApplicationSection'
 import { Footer } from '../components/layout/Footer'
 import { Navbar } from '../components/layout/Navbar'
 import { Button } from '../components/ui/Button'
@@ -739,6 +740,8 @@ export function ProfilePage() {
                       {passwordSuccess ? <div className="sm:col-span-2"><FormAlert tone="success">{passwordSuccess}</FormAlert></div> : null}
                     </form>
                   </section>
+
+                  <ManagerApplicationSection isComplexManager={profile.is_complex_manager} />
                 </>
               )}
             </div>

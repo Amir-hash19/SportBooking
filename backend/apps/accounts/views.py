@@ -24,7 +24,7 @@ from . import serializers
 from .filters import UserFilter, ComplexManagerRequestFilter
 from .models import UserAccount, Profile, ComplexManagerRequest
 from .paginations import UserPagination
-from .permissions import IsSuperAdmin
+from .permissions import IsSuperAdmin, is_super_admin
 from .throttles import UserListThrottle
 
 from drf_spectacular.utils import (
@@ -232,7 +232,7 @@ class LoginView(APIView):
                         "last_name": user.last_name,
                         "phone_number": str(user.phone_number),
                         "email": user.email,
-                        "is_super_admin": user.is_superuser,
+                        "is_super_admin": is_super_admin(user),
                         "is_complex_manager": user.is_complex_manager,
                     },
                 },
@@ -255,7 +255,9 @@ class CreateAdminUserView(APIView):
             request=serializers.AddAdminUserSerializer
     )
     def post(self, request):
-        serializer = self.serializer_class(data=request.data)
+        serializer = self.serializer_class(
+            data=request.data, context={"request": request}
+        )
 
         serializer.is_valid(raise_exception=True)
 
@@ -612,7 +614,9 @@ class RemoveAdminUserView(CreateAPIView):
             request=serializers.RemoveAdminUserSerializer
     )
     def create(self, request, *args, **kwargs):
-        serializer = self.get_serializer(data=request.data)
+        serializer = self.get_serializer(
+            data=request.data, context={"request": request}
+        )
 
         serializer.is_valid(raise_exception=True)
 
@@ -657,16 +661,47 @@ class ReviewUserManagerRequestView(UpdateAPIView):
             request=serializers.ReviewUserManagerRequestSerializer
     )
     def update(self, request, *args, **kwargs):
+        # DRF passes partial=True here for PATCH. This endpoint has always
+        # behaved as a partial update, so consume the kwarg and keep that
+        # contract for both PUT and PATCH.
+        kwargs.pop("partial", None)
+
         instance = self.get_object()
+        self.check_object_permissions(request, instance)
+
+        previous_status = instance.status
         serializer = self.get_serializer(instance, data=request.data, partial=True)
         serializer.is_valid(raise_exception=True)
-        serializer.save()
+        application = serializer.save()
+
+        logger.info(
+            "Manager application reviewed",
+            extra={
+                "event": "review_manager_application",
+                "application_id": application.id,
+                "admin_id": request.user.id,
+                "previous_status": previous_status,
+                "new_status": application.status,
+                "timestamp": application.reviewed_at.isoformat(),
+            },
+        )
 
         return Response(
             {"message":"Request reviewed successfully"}
         ,status=status.HTTP_200_OK)
         
 
+
+
+class ManagerRequestDetailView(RetrieveAPIView):
+    """Retrieve a single complex manager application for SuperAdmins."""
+
+    permission_classes = [IsSuperAdmin]
+    throttle_classes = [UserListThrottle]
+    serializer_class = serializers.ManagerRequestDetailSerializer
+    queryset = ComplexManagerRequest.objects.select_related(
+        "user__profile", "reviewed_by__profile"
+    )
 
 
 class ListUserRequestManagerView(ListAPIView):

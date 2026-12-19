@@ -16,7 +16,12 @@ from rest_framework.generics import (
     RetrieveUpdateDestroyAPIView
 )
 from rest_framework.permissions import AllowAny, IsAuthenticated
-from backend.apps.accounts.permissions import IsComplexManager, IsProfileComplete, IsSuperAdmin, IsPitchOwner
+from backend.apps.accounts.permissions import (
+    IsComplexManager,
+    IsPitchOwner,
+    IsProfileComplete,
+    is_super_admin,
+)
 from rest_framework.response import Response
 from rest_framework.views import APIView
 from rest_framework_simplejwt.tokens import RefreshToken, TokenError
@@ -146,8 +151,7 @@ class PitchListView(ListAPIView):
         """
             Check whether the requesting user belongs to the SuperAdmin group.
         """
-        user = self.request.user
-        return user.is_authenticated and user.groups.filter(name="SuperAdmin").exists()
+        return is_super_admin(self.request.user)
        
 
 

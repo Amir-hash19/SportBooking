@@ -2,8 +2,7 @@ from django.db.models.signals import m2m_changed, post_save
 from django.dispatch import receiver
 
 from .models import Profile, UserAccount
-
-SUPER_ADMIN_GROUP = "SuperAdmin"
+from .permissions import SUPER_ADMIN_GROUP
 
 
 @receiver(m2m_changed, sender=UserAccount.groups.through)

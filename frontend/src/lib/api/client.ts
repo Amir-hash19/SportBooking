@@ -74,7 +74,12 @@ function flattenMessages(value: unknown): string[] {
  * - refresh uses `detail` + `code`
  */
 function extractFieldErrors(payload: unknown): Record<string, string[]> {
-  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+  if (Array.isArray(payload)) {
+    const messages = flattenMessages(payload)
+    return messages.length ? { non_field_errors: messages } : {}
+  }
+
+  if (!payload || typeof payload !== 'object') {
     return {}
   }
 
@@ -147,6 +152,11 @@ function getErrorMessage(payload: unknown, status: number): string {
     if (typeof body.message === 'string' && body.message.trim()) {
       return body.message
     }
+  }
+
+  if (Array.isArray(payload)) {
+    const message = flattenMessages(payload)[0]
+    if (message) return message
   }
 
   return defaultMessageForStatus(status)

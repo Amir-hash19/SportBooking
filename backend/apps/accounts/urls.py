@@ -45,6 +45,12 @@ urlpatterns = [
     ),
 
     path(
+        "admin/requests/<int:pk>/",
+        views.ManagerRequestDetailView.as_view(),
+        name="admin-request-detail"
+    ),
+
+    path(
         "admin/list/requests/",
         views.ListUserRequestManagerView.as_view(),
         name="admin-list-request"

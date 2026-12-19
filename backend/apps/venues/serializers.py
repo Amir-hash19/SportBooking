@@ -6,6 +6,7 @@ from django.db import transaction
 from django.utils.text import slugify
 from phonenumber_field.serializerfields import PhoneNumberField
 from rest_framework import serializers
+from backend.apps.accounts.permissions import is_super_admin
 from backend.apps.venues.models import Venue, PitchSchedule, Image, Pitch
 User = get_user_model()
 
@@ -76,7 +77,7 @@ class ListVenueSerializer(serializers.ModelSerializer):
         request = self.context.get("request")
         data = super().to_representation(instance)
 
-        if request and request.user.is_superuser:
+        if request and is_super_admin(request.user):
             data["is_active"] = instance.is_active
             data["is_verified"] = instance.is_verified
             data["updated_at"] = instance.updated_at
