@@ -1,8 +1,8 @@
 import logging
 
 from django.db import IntegrityError
-from django.utils.decorators import method_decorator
-from django.views.decorators.cache import cache_page
+from django.db.models import Count, OuterRef, Q, Subquery, Sum
+from django.utils import timezone
 from django_filters.rest_framework import DjangoFilterBackend
 from rest_framework import filters, status
 from rest_framework.generics import (
@@ -16,11 +16,15 @@ from rest_framework.response import Response
 from rest_framework.views import APIView
 from rest_framework_simplejwt.tokens import RefreshToken, TokenError
 
+from backend.apps.bookings.models import Booking
+from backend.apps.notifications.models import Notification
+from backend.apps.venues.models import Image as PitchImage
+
 from . import serializers
 from .filters import UserFilter, ComplexManagerRequestFilter
 from .models import UserAccount, Profile, ComplexManagerRequest
 from .paginations import UserPagination
-from .permissions import IsSuperAdmin
+from .permissions import IsSuperAdmin, is_super_admin
 from .throttles import UserListThrottle
 
 from drf_spectacular.utils import (
@@ -223,9 +227,13 @@ class LoginView(APIView):
                     "access": str(refresh.access_token),
                     "refresh": str(refresh),
                     "user": {
-                        "email": str(user.phone_number),
+                        "id": user.id,
                         "name": user.name,
                         "last_name": user.last_name,
+                        "phone_number": str(user.phone_number),
+                        "email": user.email,
+                        "is_super_admin": is_super_admin(user),
+                        "is_complex_manager": user.is_complex_manager,
                     },
                 },
             },
@@ -247,7 +255,9 @@ class CreateAdminUserView(APIView):
             request=serializers.AddAdminUserSerializer
     )
     def post(self, request):
-        serializer = self.serializer_class(data=request.data)
+        serializer = self.serializer_class(
+            data=request.data, context={"request": request}
+        )
 
         serializer.is_valid(raise_exception=True)
 
@@ -335,7 +345,6 @@ class SubmitComplexManagerRequestView(APIView):
         )
 
 
-@method_decorator(cache_page(60 * 15), name="dispatch")
 class UserListView(ListAPIView):
     """
         api will return a list of users with their profiles for admin
@@ -385,6 +394,7 @@ class UserListView(ListAPIView):
             "national_id",
             "is_complex_manager",
             "is_staff",
+            "is_superuser",
             "date_created",
             "profile__avatar",
             "profile__address",
@@ -413,6 +423,53 @@ class DetailUserAccount(RetrieveAPIView):
     def get_object(self):
         return UserAccount.objects.select_related("profile").get(
             pk=self.request.user.pk
+        )
+
+
+class DashboardStatsView(APIView):
+    """Aggregate dashboard counters for the authenticated user only."""
+
+    permission_classes = [IsAuthenticated]
+    throttle_classes = [UserListThrottle]
+
+    @extend_schema(
+        summary="get current user dashboard statistics",
+        responses=serializers.DashboardStatsSerializer,
+    )
+    def get(self, request):
+        upcoming = Q(
+            booking_date__gte=timezone.localdate(),
+            status__in=["pending", "confirmed"],
+        )
+        stats = Booking.objects.filter(user=request.user).aggregate(
+            total_bookings=Count("id"),
+            pending_bookings=Count("id", filter=Q(status="pending")),
+            confirmed_bookings=Count("id", filter=Q(status="confirmed")),
+            cancelled_bookings=Count("id", filter=Q(status="cancelled")),
+            expired_bookings=Count("id", filter=Q(status="expired")),
+            upcoming_bookings=Count("id", filter=upcoming),
+            total_paid=Sum("payment__amount", filter=Q(payment__status="success")),
+        )
+        stats["total_paid"] = stats["total_paid"] or 0
+        first_image = PitchImage.objects.filter(pitch=OuterRef("pitch")).order_by(
+            "uploaded_at"
+        ).values("image")[:1]
+        stats["next_upcoming_booking"] = (
+            Booking.objects.select_related("pitch__venue", "payment")
+            .annotate(_venue_image_name=Subquery(first_image))
+            .filter(user=request.user)
+            .filter(upcoming)
+            .order_by("booking_date", "start_time", "id")
+            .first()
+        )
+        stats["unread_notifications_count"] = Notification.objects.filter(
+            user=request.user, is_read=False
+        ).count()
+
+        return Response(
+            serializers.DashboardStatsSerializer(
+                stats, context={"request": request}
+            ).data
         )
 
 
@@ -557,7 +614,9 @@ class RemoveAdminUserView(CreateAPIView):
             request=serializers.RemoveAdminUserSerializer
     )
     def create(self, request, *args, **kwargs):
-        serializer = self.get_serializer(data=request.data)
+        serializer = self.get_serializer(
+            data=request.data, context={"request": request}
+        )
 
         serializer.is_valid(raise_exception=True)
 
@@ -602,10 +661,30 @@ class ReviewUserManagerRequestView(UpdateAPIView):
             request=serializers.ReviewUserManagerRequestSerializer
     )
     def update(self, request, *args, **kwargs):
+        # DRF passes partial=True here for PATCH. This endpoint has always
+        # behaved as a partial update, so consume the kwarg and keep that
+        # contract for both PUT and PATCH.
+        kwargs.pop("partial", None)
+
         instance = self.get_object()
+        self.check_object_permissions(request, instance)
+
+        previous_status = instance.status
         serializer = self.get_serializer(instance, data=request.data, partial=True)
         serializer.is_valid(raise_exception=True)
-        serializer.save()
+        application = serializer.save()
+
+        logger.info(
+            "Manager application reviewed",
+            extra={
+                "event": "review_manager_application",
+                "application_id": application.id,
+                "admin_id": request.user.id,
+                "previous_status": previous_status,
+                "new_status": application.status,
+                "timestamp": application.reviewed_at.isoformat(),
+            },
+        )
 
         return Response(
             {"message":"Request reviewed successfully"}
@@ -614,7 +693,17 @@ class ReviewUserManagerRequestView(UpdateAPIView):
 
 
 
-@method_decorator(cache_page(60 * 15), name="dispatch")
+class ManagerRequestDetailView(RetrieveAPIView):
+    """Retrieve a single complex manager application for SuperAdmins."""
+
+    permission_classes = [IsSuperAdmin]
+    throttle_classes = [UserListThrottle]
+    serializer_class = serializers.ManagerRequestDetailSerializer
+    queryset = ComplexManagerRequest.objects.select_related(
+        "user__profile", "reviewed_by__profile"
+    )
+
+
 class ListUserRequestManagerView(ListAPIView):
     """
         api will return a list of users request whoam want to be a complex manager for admin

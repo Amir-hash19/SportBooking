@@ -14,16 +14,17 @@ urlpatterns = [
     ),
 
     path(
+        "venues/<int:pk>/",
+        views.VenueDetailView.as_view(),
+        name="venue-detail"
+    ),
+
+    path(
         "pitch/",
         views.PitchCreateView.as_view(),
         name="create-pitch-with-time"
     ),
 
-    path(
-        "pitchs/",
-        views.PitchAvailableSlotsAPIView.as_view(),
-        name="available-slots"
-    ),
     path(
         "pitch/<int:pk>/",
         views.RetrievePitchView.as_view(),

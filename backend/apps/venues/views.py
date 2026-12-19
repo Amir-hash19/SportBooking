@@ -16,7 +16,12 @@ from rest_framework.generics import (
     RetrieveUpdateDestroyAPIView
 )
 from rest_framework.permissions import AllowAny, IsAuthenticated
-from backend.apps.accounts.permissions import IsComplexManager, IsProfileComplete, IsSuperAdmin, IsPitchOwner
+from backend.apps.accounts.permissions import (
+    IsComplexManager,
+    IsPitchOwner,
+    IsProfileComplete,
+    is_super_admin,
+)
 from rest_framework.response import Response
 from rest_framework.views import APIView
 from rest_framework_simplejwt.tokens import RefreshToken, TokenError
@@ -61,9 +66,7 @@ class CreateVenueView(VenueCreateMixin, CreateAPIView):
 
 class ListVenueView(ListAPIView):
     """
-        API endpoint for listing venues with filtering, caching, and pagination.
-        Supports search, ordering, and role-based cached responses for improved
-        performance.
+        API endpoint for listing venues with filtering and pagination.
     """
     permission_classes = [IsAuthenticated]
     # throttle_classes = [VenueListThrottle]
@@ -76,27 +79,15 @@ class ListVenueView(ListAPIView):
         filters.OrderingFilter,
     ]
 
-    def get_cache_key(self, request):
-        """
-            Generate a cache key based on user type and query parameters.
-        """
-        user_type = "admin" if request.user.is_superuser else "user"
-        return f"venue_list_{user_type}_{request.GET.urlencode()}"
-    
 
-    def list(self, request, *args, **kwargs):
-        """
-            Return a cached or freshly generated list of venues.
-        """
-        cache_key = self.get_cache_key(request)
-        cached = cache.get(cache_key)
-        if cached:
-            return Response(cached)
-        
-        response = super().list(request, *args, **kwargs)
-        cache.set(cache_key, response.data, 60 * 20)
-        return response
-            
+class VenueDetailView(RetrieveAPIView):
+    """
+        API endpoint for retrieving a single venue by id.
+        Matches the venue list visibility and role-aware fields.
+    """
+    permission_classes = [IsAuthenticated]
+    queryset = Venue.objects.select_related("manager")
+    serializer_class = serializers.ListVenueSerializer
 
 
 
@@ -126,78 +117,6 @@ class PitchCreateView(APIView):
         return Response(serializers.PitchSerializer(pitch).data, status=201)
 
 
-
-
-
-
-class PitchAvailableSlotsAPIView(APIView):
-    permission_classes = [IsAuthenticated]
-
-
-    def get(self, request, pitch_id):
-       
-        day_str = request.query_params.get("day")
-        date_str = request.query_params.get("date")  
-        slot_minutes = int(request.query_params.get("slot", 60))
-
-        if not day_str or not date_str:
-            return Response(
-                {"detail": "data or day must be given."},
-                status=status.HTTP_400_BAD_REQUEST,
-            )
-
-        try:
-            day = int(day_str)
-            booking_date = date_type.fromisoformat(date_str)
-        except ValueError:
-            return Response({"detail": "data or day is invalid."}, status=400)
-
-        try:
-            pitch = Pitch.objects.get(id=pitch_id, is_active=True)
-        except Pitch.DoesNotExist:
-            return Response({"detail": "pitch did not."}, status=404)
-
-        schedules = PitchSchedule.objects.filter(pitch=pitch, day_of_week=day)
-        merged_schedules = merge_time_ranges(schedules)
-
-       
-        booked = Booking.objects.filter(
-            pitch=pitch,
-            booking_date=booking_date,
-            status__in=["pending", "confirmed"],
-        ).values_list("start_time", "end_time")
-
-        booked_ranges = list(booked)
-
-        result = []
-        for start_time, end_time in merged_schedules:
-            current = datetime.combine(booking_date, start_time)
-            end = datetime.combine(booking_date, end_time)
-
-            while current + timedelta(minutes=slot_minutes) <= end:
-                slot_start = current.time()
-                slot_end = (current + timedelta(minutes=slot_minutes)).time()
-
-                is_available = not any(
-                    slot_start < b_end and slot_end > b_start
-                    for b_start, b_end in booked_ranges
-                )
-
-                result.append({
-                    "start": slot_start.strftime("%H:%M"),
-                    "end": slot_end.strftime("%H:%M"),
-                    "is_available": is_available,
-                })
-                current += timedelta(minutes=slot_minutes)
-
-        return Response({
-            "pitch_id": pitch_id,
-            "date": date_str,
-            "day": day,
-            "slot_minutes": slot_minutes,
-            "slots": result,
-        })
-    
 
 
 
@@ -232,8 +151,7 @@ class PitchListView(ListAPIView):
         """
             Check whether the requesting user belongs to the SuperAdmin group.
         """
-        user = self.request.user
-        return user.is_authenticated and user.groups.filter(name="SuperAdmin").exists()
+        return is_super_admin(self.request.user)
        
 
 

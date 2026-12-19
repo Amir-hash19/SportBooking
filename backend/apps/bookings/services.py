@@ -4,10 +4,12 @@ from datetime import datetime, timedelta, date as date_type
 from time import time as time_type
 
 from django.db import transaction
+from django.db.models import Q
 from django.utils import timezone
 
 from backend.apps.bookings.models import Booking, Payment
-from backend.apps.venues.models import PitchSchedule
+from backend.apps.notifications.models import Notification
+from backend.apps.venues.models import Pitch, PitchSchedule
 
 
 DAY_MAP = {
@@ -19,6 +21,11 @@ DAY_MAP = {
     5: "saturday",
     6: "sunday",
 }
+
+
+def _blocking_bookings(now=None):
+    now = now or timezone.now()
+    return Q(status="confirmed") | Q(status="pending", expires_at__gt=now)
 
 
 def merge_time_ranges(schedules):
@@ -51,12 +58,14 @@ def get_available_slots(pitch, booking_date, slot_minutes=60):
 
     merged_schedules = merge_time_ranges(schedules)
 
+    now = timezone.now()
     booked_ranges = list(
         Booking.objects.filter(
             pitch=pitch,
             booking_date=booking_date,
-            status__in=["pending", "confirmed"],
-        ).values_list("start_time", "end_time")
+        )
+        .filter(_blocking_bookings(now))
+        .values_list("start_time", "end_time")
     )
 
     slots = []
@@ -101,15 +110,25 @@ def create_booking(user, pitch, booking_date, start_time, end_time):
     _validate_slot_in_schedule(pitch, booking_date, start_time, end_time)
 
     with transaction.atomic():
+        # Serialize bookings per pitch; there is no DB-level range constraint.
+        Pitch.objects.select_for_update().get(pk=pitch.pk)
+
+        now = timezone.now()
+        Booking.objects.filter(
+            user=user,
+            status="pending",
+            expires_at__lt=now,
+        ).update(status="expired")
+
         conflicting = (
             Booking.objects.select_for_update()
             .filter(
                 pitch=pitch,
                 booking_date=booking_date,
-                status__in=["pending", "confirmed"],
                 start_time__lt=end_time,
                 end_time__gt=start_time,
             )
+            .filter(_blocking_bookings(now))
         )
 
         if conflicting.exists():
@@ -122,12 +141,57 @@ def create_booking(user, pitch, booking_date, start_time, end_time):
             start_time=start_time,
             end_time=end_time,
         )
+
+        Notification.objects.create(
+            user=user,
+            title="Booking created",
+            message=(
+                f"Your booking for {pitch.pitch_name} on {booking_date} "
+                f"from {start_time:%H:%M} to {end_time:%H:%M} is pending payment."
+            ),
+            notification_type=Notification.NotificationType.BOOKING_CREATED,
+            link=f"/bookings/{booking.id}",
+        )
+
+        return booking
+
+
+def cancel_booking(booking):
+    with transaction.atomic():
+        booking = Booking.objects.select_for_update().select_related(
+            "pitch__venue"
+        ).get(pk=booking.pk)
+
+        if booking.status == "pending" and booking.expires_at < timezone.now():
+            booking.status = "expired"
+            booking.save(update_fields=["status"])
+            raise ValueError("booking time is over.")
+
+        if booking.status != "pending":
+            raise ValueError("Only pending bookings can be cancelled.")
+
+        booking.status = "cancelled"
+        booking.save(update_fields=["status"])
+
+        Notification.objects.create(
+            user=booking.user,
+            title="Booking cancelled",
+            message=(
+                f"Your booking for {booking.pitch.pitch_name} on "
+                f"{booking.booking_date} was cancelled."
+            ),
+            notification_type=Notification.NotificationType.BOOKING_CANCELLED,
+            link=f"/bookings/{booking.id}",
+        )
+
         return booking
 
 
 def process_mock_payment(booking):
     with transaction.atomic():
-        booking = Booking.objects.select_for_update().get(pk=booking.pk)
+        booking = Booking.objects.select_for_update().select_related(
+            "pitch__venue"
+        ).get(pk=booking.pk)
 
         if booking.status != "pending":
             raise ValueError("Only pending reservations is availabe to pay.")
@@ -148,5 +212,17 @@ def process_mock_payment(booking):
 
         booking.status = "confirmed" if success else "cancelled"
         booking.save(update_fields=["status"])
+
+        if success:
+            Notification.objects.create(
+                user=booking.user,
+                title="Booking confirmed",
+                message=(
+                    f"Your booking for {booking.pitch.pitch_name} is confirmed. "
+                    f"Tracking code: {booking.tracking_code}."
+                ),
+                notification_type=Notification.NotificationType.BOOKING_CONFIRMED,
+                link=f"/bookings/{booking.id}",
+            )
 
         return payment

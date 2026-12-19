@@ -1,19 +1,38 @@
 import re
 from django.contrib.auth import authenticate, get_user_model
-from django.contrib.auth.models import Group
 from django.core.validators import RegexValidator
 from django.db import transaction
+from django.utils import timezone
 from phonenumber_field.serializerfields import PhoneNumberField
 from rest_framework import serializers
 
 from backend.apps.accounts.models import ComplexManagerRequest, UserAccount, Profile
+from backend.apps.bookings.serializers import BookingDetailSerializer
+from backend.apps.notifications.models import Notification
 
 from .models import Profile, UserAccount
-from .signals import SUPER_ADMIN_GROUP
+from .permissions import (
+    SUPER_ADMIN_GROUP,
+    get_super_admin_group,
+    is_super_admin,
+    super_admin_count,
+)
 
 User = get_user_model()
 
-SUPER_ADMIN_GROUP = "SuperAdmin"
+MAX_AVATAR_SIZE = 5 * 1024 * 1024
+
+
+def get_super_admin_group_or_error():
+    group = get_super_admin_group()
+    if group is None:
+        raise serializers.ValidationError("SuperAdmin group is not configured.")
+    return group
+
+
+def validate_avatar_size(value):
+    if value.size > MAX_AVATAR_SIZE:
+        raise serializers.ValidationError("Avatar image must be smaller than 5 MB.")
 
 
 
@@ -152,6 +171,10 @@ class AddAdminUserSerializer(serializers.Serializer):
 
     phone_number = PhoneNumberField()
 
+    def validate(self, attrs):
+        get_super_admin_group_or_error()
+        return attrs
+
     def validate_phone_number(self, value):
         try:
             user = UserAccount.objects.get(phone_number=value)
@@ -169,8 +192,7 @@ class AddAdminUserSerializer(serializers.Serializer):
         Returns the updated user instance.
         """
         user = validated_data["phone_number"]
-
-        group = Group.objects.get(name=SUPER_ADMIN_GROUP)
+        group = get_super_admin_group_or_error()
 
         user.groups.add(group)
 
@@ -202,12 +224,35 @@ class CreateComplexManagerRequestSerializer(serializers.ModelSerializer):
         return attrs
 
     def create(self, validated_data):
-        return ComplexManagerRequest.objects.create(user=self.context["request"].user)
+        user = self.context["request"].user
+        existing = ComplexManagerRequest.objects.filter(user=user).first()
+
+        if existing:
+            if existing.status != ComplexManagerRequest.Status.REJECTED:
+                raise serializers.ValidationError("You already have a request")
+
+            existing.status = ComplexManagerRequest.Status.PENDING
+            existing.review_note = ""
+            existing.reviewed_by = None
+            existing.reviewed_at = None
+            existing.save()
+            return existing
+
+        return ComplexManagerRequest.objects.create(user=user)
 
 
 
 class ProfileUserSerializer(serializers.ModelSerializer):
-    gender = serializers.CharField(source="get_gender_display", read_only=True)
+    avatar = serializers.ImageField(
+        required=False,
+        allow_null=True,
+        use_url=True,
+        validators=[validate_avatar_size],
+    )
+    gender = serializers.ChoiceField(choices=Profile.GENDER_TYPE, required=False)
+    gender_display = serializers.CharField(source="get_gender_display", read_only=True)
+    is_complete = serializers.BooleanField(read_only=True)
+
     class Meta:
         model = Profile
         fields = [
@@ -215,6 +260,8 @@ class ProfileUserSerializer(serializers.ModelSerializer):
             "birth_date",
             "address",
             "gender",
+            "gender_display",
+            "is_complete",
             "second_number",
             "sport_fame",
             "medical_fame",
@@ -227,34 +274,67 @@ class ListUserSerializer(serializers.ModelSerializer):
     """
         Serializer for retrieving and updating user account with nested profile.
         Handles partial profile update separately if profile data is provided.
-        Exposes name, last name, phone, email, date created, and profile fields.
+        Exposes name, last name, phone, email, date created, role flags, and profile fields.
     """
     profile = ProfileUserSerializer(required=False)
+    avatar = serializers.ImageField(
+        write_only=True,
+        required=False,
+        allow_null=True,
+        validators=[validate_avatar_size],
+    )
+    full_name = serializers.SerializerMethodField()
+    is_super_admin = serializers.SerializerMethodField()
 
     class Meta:
         model = UserAccount
         fields = [
+            "id",
             "name",
             "last_name",
+            "full_name",
+            "avatar",
             "phone_number",
             "email",
+            "is_complex_manager",
+            "is_super_admin",
             "date_created",
             "profile",
         ]
+        extra_kwargs = {
+            "is_complex_manager": {"read_only": True},
+        }
+
+    def get_full_name(self, obj):
+        return f"{obj.name} {obj.last_name}".strip()
+
+    def get_is_super_admin(self, obj):
+        return is_super_admin(obj)
+
+    def to_internal_value(self, data):
+        profile_field = self.fields.get("profile")
+        if profile_field is not None and self.instance is not None:
+            profile_field.instance = self.instance.profile
+        return super().to_internal_value(data)
 
     def update(self, instance, validated_data):
         profile_data = validated_data.pop("profile", None)
+        avatar_provided = "avatar" in validated_data
+        avatar = validated_data.pop("avatar", None)
 
         for attr, value in validated_data.items():
             setattr(instance, attr, value)
 
         instance.save()
 
-        if profile_data:
+        if profile_data or avatar_provided:
             profile = instance.profile
 
-            for attr, value in profile_data.items():
+            for attr, value in (profile_data or {}).items():
                 setattr(profile, attr, value)
+
+            if avatar_provided:
+                profile.avatar = avatar
 
             profile.save()
 
@@ -293,14 +373,24 @@ class RemoveAdminUserSerializer(serializers.Serializer):
         except UserAccount.DoesNotExist:
             raise serializers.ValidationError("User not found")
 
-        if not user.groups.filter(name=SUPER_ADMIN_GROUP).exists():
+        group = get_super_admin_group_or_error()
+        if not user.groups.filter(id=group.id).exists():
             raise serializers.ValidationError("User is Not SuperAdmin.")
+
+        request = self.context.get("request")
+        if request is not None and request.user == user:
+            raise serializers.ValidationError(
+                "You cannot remove your own SuperAdmin privileges."
+            )
+
+        if super_admin_count() <= 1:
+            raise serializers.ValidationError("Cannot remove the last SuperAdmin.")
+
         return user
 
     def save(self, **kwargs):
         user = self.validated_data["phone_number"]
-
-        group = Group.objects.get(name=SUPER_ADMIN_GROUP)
+        group = get_super_admin_group_or_error()
 
         user.groups.remove(group)
 
@@ -310,22 +400,84 @@ class RemoveAdminUserSerializer(serializers.Serializer):
 
 class ReviewUserManagerRequestSerializer(serializers.ModelSerializer):
     """
-
     Serializer for admin review of complex manager requests.
-    Updates status and review note, sets reviewed_by from authenticated user in context.
 
+    Only explicit status transitions are allowed. ``review_note`` is required
+    for rejection; reviewer and review time are always set server-side.
     """
+
+    _ALLOWED_TRANSITIONS = {
+        ComplexManagerRequest.Status.PENDING: {
+            ComplexManagerRequest.Status.APPROVED,
+            ComplexManagerRequest.Status.REJECTED,
+        },
+        ComplexManagerRequest.Status.APPROVED: {
+            ComplexManagerRequest.Status.REJECTED,
+        },
+        ComplexManagerRequest.Status.REJECTED: set(),
+    }
 
     class Meta:
         model = ComplexManagerRequest
 
         fields = ["status", "review_note", "reviewed_by"]
+        extra_kwargs = {"reviewed_by": {"read_only": True}}
+
+    def validate(self, attrs):
+        new_status = attrs.get("status")
+        if new_status is None:
+            raise serializers.ValidationError(
+                {"status": "A review decision is required."}
+            )
+
+        previous_status = self.instance.status
+        if new_status not in self._ALLOWED_TRANSITIONS.get(previous_status, set()):
+            raise serializers.ValidationError(
+                {
+                    "status": (
+                        f"Cannot change status from '{previous_status}' "
+                        f"to '{new_status}'."
+                    )
+                }
+            )
+
+        if new_status == ComplexManagerRequest.Status.REJECTED:
+            review_note = str(attrs.get("review_note") or "").strip()
+            if not review_note:
+                raise serializers.ValidationError(
+                    {"review_note": "A review note is required when rejecting."}
+                )
+
+        return attrs
 
     def update(self, instance, validated_data):
-        instance.status = validated_data.get("status", instance.status)
-        instance.review_note = validated_data.get("review_note", instance.review_note)
-        instance.reviewed_by = self.context["request"].user
-        instance.save()
+        user = instance.user
+
+        with transaction.atomic():
+            instance.status = validated_data.get("status", instance.status)
+            instance.review_note = validated_data.get(
+                "review_note", instance.review_note
+            )
+            instance.reviewed_by = self.context["request"].user
+            instance.reviewed_at = timezone.now()
+            instance.save()
+
+            user.is_complex_manager = (
+                instance.status == ComplexManagerRequest.Status.APPROVED
+            )
+            user.save(update_fields=["is_complex_manager", "is_staff"])
+
+            Notification.objects.create(
+                user=user,
+                title="Manager request reviewed",
+                message=(
+                    "Your complex manager request was "
+                    f"{instance.get_status_display().lower()}."
+                ),
+                notification_type=Notification.NotificationType.SYSTEM_ALERT,
+                link="",
+            )
+
         return instance
 
 
@@ -351,7 +503,37 @@ class UserRequestManagerSerializer(serializers.ModelSerializer):
     class Meta:
         model = ComplexManagerRequest
         fields = [
-        "status", "user",
+        "id", "status", "user",
         "review_note", 
         "reviewed_at", "created_at","reviewed_by"
         ]
+
+
+class ManagerRequestDetailSerializer(UserRequestManagerSerializer):
+    """Read-only detail representation of a single manager application."""
+
+    class Meta(UserRequestManagerSerializer.Meta):
+        fields = [
+            "id",
+            "status",
+            "user",
+            "review_note",
+            "reviewed_by",
+            "reviewed_at",
+            "created_at",
+            "updated_at",
+        ]
+
+
+class DashboardStatsSerializer(serializers.Serializer):
+    """Read-only dashboard counters aggregated for the authenticated user."""
+
+    total_bookings = serializers.IntegerField()
+    pending_bookings = serializers.IntegerField()
+    confirmed_bookings = serializers.IntegerField()
+    cancelled_bookings = serializers.IntegerField()
+    expired_bookings = serializers.IntegerField()
+    upcoming_bookings = serializers.IntegerField()
+    next_upcoming_booking = BookingDetailSerializer(read_only=True, allow_null=True)
+    total_paid = serializers.DecimalField(max_digits=15, decimal_places=0)
+    unread_notifications_count = serializers.IntegerField()
