@@ -342,6 +342,86 @@ class ListUserSerializer(serializers.ModelSerializer):
 
 
 
+class AdminUserSerializer(serializers.ModelSerializer):
+    """Read-only user representation for SuperAdmin user management."""
+
+    profile = ProfileUserSerializer(read_only=True)
+    full_name = serializers.SerializerMethodField()
+    is_super_admin = serializers.SerializerMethodField()
+    groups = serializers.SlugRelatedField(
+        many=True, read_only=True, slug_field="name"
+    )
+
+    class Meta:
+        model = UserAccount
+        fields = [
+            "id",
+            "name",
+            "last_name",
+            "full_name",
+            "phone_number",
+            "email",
+            "is_active",
+            "is_complex_manager",
+            "is_super_admin",
+            "is_staff",
+            "groups",
+            "date_created",
+            "updated_at",
+            "profile",
+        ]
+        read_only_fields = [
+            "name",
+            "last_name",
+            "phone_number",
+            "email",
+            "is_active",
+            "is_complex_manager",
+            "is_staff",
+            "date_created",
+            "updated_at",
+        ]
+
+    def get_full_name(self, obj):
+        return f"{obj.name} {obj.last_name}".strip()
+
+    def get_is_super_admin(self, obj):
+        return any(group.name == SUPER_ADMIN_GROUP for group in obj.groups.all())
+
+
+class UserStatusSerializer(serializers.Serializer):
+    """Validate an explicit activation or deactivation decision."""
+
+    is_active = serializers.BooleanField()
+
+    def validate(self, attrs):
+        request = self.context.get("request")
+        target_user = self.context.get("target_user")
+
+        if (
+            request is not None
+            and target_user is not None
+            and request.user.pk == target_user.pk
+        ):
+            raise serializers.ValidationError(
+                {"is_active": "You cannot change your own account status."}
+            )
+
+        new_value = attrs["is_active"]
+        if (
+            target_user is not None
+            and not new_value
+            and target_user.groups.filter(name=SUPER_ADMIN_GROUP).exists()
+            and super_admin_count() <= 1
+        ):
+            raise serializers.ValidationError(
+                {"is_active": "Cannot deactivate the last SuperAdmin."}
+            )
+
+        return attrs
+
+
+
 class ChangePasswordSerializer(serializers.Serializer):
     """
         Serializer for changing user password.

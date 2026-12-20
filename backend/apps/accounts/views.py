@@ -2,6 +2,7 @@ import logging
 
 from django.db import IntegrityError
 from django.db.models import Count, OuterRef, Q, Subquery, Sum
+from django.shortcuts import get_object_or_404
 from django.utils import timezone
 from django_filters.rest_framework import DjangoFilterBackend
 from rest_framework import filters, status
@@ -38,6 +39,30 @@ from drf_spectacular.utils import extend_schema
 
 
 logger = logging.getLogger(__name__)
+
+
+def log_admin_user_action(
+    request,
+    *,
+    event,
+    action,
+    target_user_id,
+    previous_value,
+    new_value,
+):
+    """Log privileged user-management actions without personal identifiers."""
+    logger.info(
+        "Admin user management action",
+        extra={
+            "event": event,
+            "admin_id": getattr(request.user, "id", None),
+            "target_user_id": target_user_id,
+            "action": action,
+            "previous_value": previous_value,
+            "new_value": new_value,
+            "timestamp": timezone.now().isoformat(),
+        },
+    )
 
 
 class CreateUserAccountView(APIView):
@@ -269,16 +294,13 @@ class CreateAdminUserView(APIView):
             )    
             raise
 
-        logger.info(
-            "User promoted to SuperAdmin",
-            extra={
-                "event": "promote_superadmin",
-                "performed_by":request.user.id,
-                "target_user_id":user.id,
-                "ip":request.META.get("REMOTE_ADDR"),
-                "method": request.method
-                
-            }
+        log_admin_user_action(
+            request,
+            event="promote_superadmin",
+            action="promote_superadmin",
+            target_user_id=user.id,
+            previous_value=False,
+            new_value=True,
         )
 
         return Response(
@@ -360,7 +382,7 @@ class UserListView(ListAPIView):
 
     """
     permission_classes = [IsSuperAdmin]
-    serializer_class = serializers.ListUserSerializer
+    serializer_class = serializers.AdminUserSerializer
     throttle_classes = [UserListThrottle]
     pagination_class = UserPagination
     filter_backends = [
@@ -369,7 +391,7 @@ class UserListView(ListAPIView):
         filters.OrderingFilter,
     ]
 
-    search_fields = ["phone_number", "email"]
+    search_fields = ["name", "last_name", "phone_number", "email"]
     filterset_class = UserFilter
     
     def list(self, request, *args, **kwargs):
@@ -386,20 +408,10 @@ class UserListView(ListAPIView):
         return super().list(request, *args, **kwargs)
 
     def get_queryset(self):
-        return UserAccount.objects.select_related("profile").only(
-            "name",
-            "last_name",
-            "email",
-            "phone_number",
-            "national_id",
-            "is_complex_manager",
-            "is_staff",
-            "is_superuser",
-            "date_created",
-            "profile__avatar",
-            "profile__address",
-            "profile__gender",
-            "profile__second_number",
+        return (
+            UserAccount.objects.select_related("profile")
+            .prefetch_related("groups")
+            .all()
         )
 
 
@@ -423,6 +435,83 @@ class DetailUserAccount(RetrieveAPIView):
     def get_object(self):
         return UserAccount.objects.select_related("profile").get(
             pk=self.request.user.pk
+        )
+
+
+class AdminUserDetailView(RetrieveAPIView):
+    """Retrieve one user's administrative fields for SuperAdmins only."""
+
+    permission_classes = [IsSuperAdmin]
+    throttle_classes = [UserListThrottle]
+    serializer_class = serializers.AdminUserSerializer
+
+    def get_queryset(self):
+        return (
+            UserAccount.objects.select_related("profile")
+            .prefetch_related("groups")
+            .all()
+        )
+
+    def get_object(self):
+        user = super().get_object()
+        log_admin_user_action(
+            self.request,
+            event="admin_user_detail_viewed",
+            action="view",
+            target_user_id=user.id,
+            previous_value=None,
+            new_value=None,
+        )
+        return user
+
+
+class AdminUserStatusView(APIView):
+    """Activate or deactivate a user via one explicit PATCH operation."""
+
+    permission_classes = [IsSuperAdmin]
+    throttle_classes = [UserListThrottle]
+    serializer_class = serializers.UserStatusSerializer
+    http_method_names = ["patch", "options"]
+
+    def patch(self, request, pk):
+        target_user = get_object_or_404(UserAccount.objects.all(), pk=pk)
+
+        serializer = self.serializer_class(
+            data=request.data,
+            context={"request": request, "target_user": target_user},
+        )
+        serializer.is_valid(raise_exception=True)
+
+        previous_value = target_user.is_active
+        new_value = serializer.validated_data["is_active"]
+
+        if previous_value != new_value:
+            target_user.is_active = new_value
+            target_user.save(update_fields=["is_active", "updated_at"])
+
+        action = "activate" if new_value else "deactivate"
+        log_admin_user_action(
+            request,
+            event="admin_user_status_changed",
+            action=action,
+            target_user_id=target_user.id,
+            previous_value=previous_value,
+            new_value=new_value,
+        )
+
+        if previous_value == new_value:
+            state_message = "active" if new_value else "inactive"
+            message = f"User is already {state_message}."
+        else:
+            message = "User activated." if new_value else "User deactivated."
+
+        return Response(
+            {
+                "message": message,
+                "user_id": target_user.id,
+                "is_active": new_value,
+            },
+            status=status.HTTP_200_OK,
         )
 
 
@@ -620,17 +709,17 @@ class RemoveAdminUserView(CreateAPIView):
 
         serializer.is_valid(raise_exception=True)
 
+        target_user = serializer.validated_data["phone_number"]
         user = serializer.save()
 
-        logger.warning(
-            "SuperAdmin role removed",
-            extra={
-                "event": "remove_superadmin",
-                "performed_by": request.user.id,
-                "target_user_id": user.id,
-                "target_phone": str(user.phone_number),
-                }
-            )
+        log_admin_user_action(
+            request,
+            event="remove_superadmin",
+            action="remove_superadmin",
+            target_user_id=user.id,
+            previous_value=True,
+            new_value=False,
+        )
 
         return Response(
             {

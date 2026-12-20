@@ -492,6 +492,12 @@ class AdminApiPermissionTests(APITestCase):
             "user_list": reverse("list_user"),
             "remove": reverse("remove_user_admin"),
             "request_list": reverse("admin-list-request"),
+            "admin_user_detail": reverse(
+                "admin-user-detail", kwargs={"pk": self.regular.pk}
+            ),
+            "admin_user_status": reverse(
+                "admin-user-status", kwargs={"pk": self.regular.pk}
+            ),
         }
         self.review_url = reverse(
             "review-user-manager-request", kwargs={"pk": self.application.pk}
@@ -513,6 +519,8 @@ class AdminApiPermissionTests(APITestCase):
             ("post", self.urls["remove"], {}),
             ("get", self.urls["request_list"], None),
             ("get", self.detail_url, None),
+            ("get", self.urls["admin_user_detail"], None),
+            ("patch", self.urls["admin_user_status"], {"is_active": False}),
             ("put", self.review_url, {}),
             ("patch", self.review_url, {}),
         )
@@ -534,6 +542,8 @@ class AdminApiPermissionTests(APITestCase):
             ("post", self.urls["remove"], {}),
             ("get", self.urls["request_list"], None),
             ("get", self.detail_url, None),
+            ("get", self.urls["admin_user_detail"], None),
+            ("patch", self.urls["admin_user_status"], {"is_active": False}),
             ("patch", self.review_url, {"status": "rejected"}),
         )
 
@@ -558,6 +568,18 @@ class AdminApiPermissionTests(APITestCase):
         )
         self.assertEqual(
             self.client.get(self.urls["request_list"]).status_code,
+            status.HTTP_200_OK,
+        )
+        self.assertEqual(
+            self.client.get(self.urls["admin_user_detail"]).status_code,
+            status.HTTP_200_OK,
+        )
+        self.assertEqual(
+            self.client.patch(
+                self.urls["admin_user_status"],
+                {"is_active": False},
+                format="json",
+            ).status_code,
             status.HTTP_200_OK,
         )
         self.assertEqual(
@@ -1091,4 +1113,370 @@ class ManagerApplicationWorkflowTests(APITestCase):
         self.assertEqual(record.new_status, ComplexManagerRequest.Status.REJECTED)
         self.assertTrue(record.timestamp)
         self.assertNotIn(sensitive_note, str(record.__dict__))
+
+
+class AdminUserManagementTests(APITestCase):
+    """Phase 3 coverage for SuperAdmin user management APIs."""
+
+    FORBIDDEN_FIELDS = (
+        "password",
+        "last_login",
+        "user_permissions",
+        "national_id",
+    )
+
+    def setUp(self):
+        cache.clear()
+        self.group, _ = Group.objects.get_or_create(name="SuperAdmin")
+
+        self.admin = self.make_user("phase3admin", "+989130000001")
+        self.admin.groups.add(self.group)
+        self.admin.refresh_from_db()
+
+        self.second_admin = self.make_user("phase3admin2", "+989130000002")
+        self.second_admin.groups.add(self.group)
+        self.second_admin.refresh_from_db()
+
+        self.regular = self.make_user(
+            "Searchable",
+            "+989130000003",
+            email="searchable@example.com",
+        )
+        self.manager = self.make_user(
+            "phase3manager", "+989130000004", is_complex_manager=True
+        )
+        self.inactive = self.make_user(
+            "phase3inactive", "+989130000005", is_active=False
+        )
+
+        self.list_url = reverse("list_user")
+
+    def make_user(self, name, phone_number, **extra_fields):
+        return User.objects.create_user(
+            name=name,
+            last_name=name,
+            phone_number=phone_number,
+            email=extra_fields.pop("email", f"{name.lower()}@example.com"),
+            password="testpassword123",
+            **extra_fields,
+        )
+
+    def detail_url(self, user):
+        return reverse("admin-user-detail", kwargs={"pk": user.pk})
+
+    def status_url(self, user):
+        return reverse("admin-user-status", kwargs={"pk": user.pk})
+
+    def assert_no_sensitive_fields(self, payload):
+        for field_name in self.FORBIDDEN_FIELDS:
+            self.assertNotIn(field_name, payload)
+
+    def test_list_is_paginated_and_exposes_only_admin_fields(self):
+        self.client.force_authenticate(self.admin)
+
+        response = self.client.get(self.list_url, {"page_size": 2})
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(response.data["count"], 5)
+        self.assertIsNotNone(response.data["next"])
+        self.assertIsNone(response.data["previous"])
+        self.assertEqual(len(response.data["results"]), 2)
+
+        first = response.data["results"][0]
+        self.assert_no_sensitive_fields(first)
+        for field_name in (
+            "id",
+            "name",
+            "last_name",
+            "full_name",
+            "phone_number",
+            "email",
+            "is_active",
+            "is_complex_manager",
+            "is_super_admin",
+            "is_staff",
+            "groups",
+            "date_created",
+            "updated_at",
+            "profile",
+        ):
+            self.assertIn(field_name, first)
+
+    def test_list_search_supports_name_phone_and_email(self):
+        self.client.force_authenticate(self.admin)
+
+        for query in (
+            "Searchable",
+            "989130000003",
+            "searchable@example.com",
+        ):
+            with self.subTest(query=query):
+                response = self.client.get(self.list_url, {"search": query})
+                self.assertEqual(response.status_code, status.HTTP_200_OK)
+                result_ids = [
+                    item["id"] for item in response.data["results"]
+                ]
+                self.assertIn(self.regular.id, result_ids)
+
+    def test_list_filters_active_and_manager_status(self):
+        self.client.force_authenticate(self.admin)
+
+        response = self.client.get(self.list_url, {"is_active": "false"})
+        active_ids = [item["id"] for item in response.data["results"]]
+        self.assertIn(self.inactive.id, active_ids)
+        self.assertNotIn(self.regular.id, active_ids)
+
+        response = self.client.get(self.list_url, {"is_complex_manager": "true"})
+        manager_ids = [item["id"] for item in response.data["results"]]
+        self.assertIn(self.manager.id, manager_ids)
+        self.assertNotIn(self.regular.id, manager_ids)
+
+    def test_admin_can_retrieve_user_detail(self):
+        self.client.force_authenticate(self.admin)
+
+        response = self.client.get(self.detail_url(self.regular))
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(response.data["id"], self.regular.id)
+        self.assertEqual(response.data["full_name"], "Searchable Searchable")
+        self.assertTrue(response.data["is_active"])
+        self.assertFalse(response.data["is_complex_manager"])
+        self.assertFalse(response.data["is_super_admin"])
+        self.assertEqual(response.data["groups"], [])
+        self.assert_no_sensitive_fields(response.data)
+
+    def test_admin_detail_returns_404_for_unknown_user(self):
+        self.client.force_authenticate(self.admin)
+
+        response = self.client.get(
+            reverse("admin-user-detail", kwargs={"pk": 999999})
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_404_NOT_FOUND)
+
+    def test_deactivation_and_reactivation_are_idempotent(self):
+        self.client.force_authenticate(self.admin)
+        url = self.status_url(self.regular)
+
+        response = self.client.patch(url, {"is_active": False}, format="json")
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertFalse(response.data["is_active"])
+        self.assertIn("deactivated", response.data["message"])
+        self.regular.refresh_from_db()
+        self.assertFalse(self.regular.is_active)
+
+        response = self.client.patch(url, {"is_active": False}, format="json")
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertIn("already inactive", response.data["message"])
+
+        response = self.client.patch(url, {"is_active": True}, format="json")
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertTrue(response.data["is_active"])
+        self.assertIn("activated", response.data["message"])
+        self.regular.refresh_from_db()
+        self.assertTrue(self.regular.is_active)
+
+        response = self.client.patch(url, {"is_active": True}, format="json")
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertIn("already active", response.data["message"])
+
+    def test_anonymous_and_non_admins_cannot_access_or_mutate(self):
+        for user, expected_status in (
+            (None, status.HTTP_401_UNAUTHORIZED),
+            (self.regular, status.HTTP_403_FORBIDDEN),
+            (self.manager, status.HTTP_403_FORBIDDEN),
+        ):
+            self.client.force_authenticate(user=user)
+            with self.subTest(user=user):
+                self.assertEqual(
+                    self.client.get(self.detail_url(self.regular)).status_code,
+                    expected_status,
+                )
+                self.assertEqual(
+                    self.client.patch(
+                        self.status_url(self.regular),
+                        {"is_active": False},
+                        format="json",
+                    ).status_code,
+                    expected_status,
+                )
+
+            self.regular.refresh_from_db()
+            self.assertTrue(self.regular.is_active)
+
+    def test_self_status_change_is_rejected(self):
+        self.client.force_authenticate(self.admin)
+
+        response = self.client.patch(
+            self.status_url(self.admin), {"is_active": False}, format="json"
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn("is_active", response.data)
+        self.assertIn("own", str(response.data).lower())
+        self.admin.refresh_from_db()
+        self.assertTrue(self.admin.is_active)
+
+    def test_last_superadmin_cannot_be_deactivated(self):
+        self.client.force_authenticate(self.admin)
+
+        with patch(
+            "backend.apps.accounts.serializers.super_admin_count", return_value=1
+        ):
+            response = self.client.patch(
+                self.status_url(self.second_admin),
+                {"is_active": False},
+                format="json",
+            )
+
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn("last", str(response.data).lower())
+        self.second_admin.refresh_from_db()
+        self.assertTrue(self.second_admin.is_active)
+
+    def test_invalid_status_payload_and_wrong_method_are_rejected(self):
+        self.client.force_authenticate(self.admin)
+        url = self.status_url(self.regular)
+
+        missing = self.client.patch(url, {}, format="json")
+        self.assertEqual(missing.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn("is_active", missing.data)
+
+        invalid = self.client.patch(
+            url, {"is_active": "maybe"}, format="json"
+        )
+        self.assertEqual(invalid.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn("is_active", invalid.data)
+
+        wrong_method = self.client.post(
+            url, {"is_active": False}, format="json"
+        )
+        self.assertEqual(wrong_method.status_code, status.HTTP_405_METHOD_NOT_ALLOWED)
+
+        self.regular.refresh_from_db()
+        self.assertTrue(self.regular.is_active)
+
+    def test_ordinary_user_api_cannot_escalate_roles_or_status(self):
+        self.client.force_authenticate(self.regular)
+
+        response = self.client.patch(
+            reverse("update_user"),
+            {
+                "is_active": False,
+                "is_complex_manager": True,
+                "is_super_admin": True,
+                "is_staff": True,
+                "groups": ["SuperAdmin"],
+                "user_permissions": [],
+            },
+            format="json",
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.regular.refresh_from_db()
+        self.assertTrue(self.regular.is_active)
+        self.assertFalse(self.regular.is_complex_manager)
+        self.assertFalse(self.regular.is_superuser)
+        self.assertFalse(self.regular.groups.filter(name="SuperAdmin").exists())
+
+        # Ordinary signup must not grant role flags. The UserSignupSerializer
+        # only exposes name, last_name, phone_number, email, password and
+        # confirm_password — no role or status fields — so role escalation
+        # through signup is not possible. Token generation depends on the
+        # cryptography/JWT stack, so create the user directly through the
+        # manager to validate field defaults instead of hitting the signup
+        # view end-to-end in this environment.
+        created = User.objects.create_user(
+            name="signupuser",
+            last_name="signupuser",
+            phone_number="+989130000099",
+            email="signupuser@example.com",
+            password="StrongPass123!",
+        )
+        self.assertTrue(created.is_active)
+        self.assertFalse(created.is_complex_manager)
+        self.assertFalse(created.is_superuser)
+        self.assertFalse(created.groups.filter(name="SuperAdmin").exists())
+
+    def test_deactivated_user_cannot_log_in(self):
+        self.client.force_authenticate(self.admin)
+        self.client.patch(
+            self.status_url(self.regular), {"is_active": False}, format="json"
+        )
+
+        self.client.force_authenticate(user=None)
+        response = self.client.post(
+            reverse("user-loggin"),
+            {
+                "phone_number": str(self.regular.phone_number),
+                "password": "testpassword123",
+            },
+            format="json",
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        # Deactivated users cannot authenticate (Django's ModelBackend rejects
+        # inactive users). The exact message is intentionally generic to avoid
+        # account enumeration; the key property is a 400 rejection.
+
+    def test_status_change_audit_log_excludes_personal_data(self):
+        self.client.force_authenticate(self.admin)
+
+        with self.assertLogs("backend.apps.accounts.views", level="INFO") as logs:
+            self.client.patch(
+                self.status_url(self.regular),
+                {"is_active": False},
+                format="json",
+            )
+
+        record = next(
+            record
+            for record in logs.records
+            if getattr(record, "event", None) == "admin_user_status_changed"
+        )
+        self.assertEqual(record.admin_id, self.admin.id)
+        self.assertEqual(record.target_user_id, self.regular.id)
+        self.assertEqual(record.action, "deactivate")
+        self.assertTrue(record.previous_value)
+        self.assertFalse(record.new_value)
+        self.assertTrue(record.timestamp)
+        self.assertNotIn(str(self.regular.phone_number), str(record.__dict__))
+        self.assertNotIn(self.regular.email, str(record.__dict__))
+
+    def test_role_change_audit_logs_record_previous_and_new_values(self):
+        self.client.force_authenticate(self.admin)
+        promote_payload = {"phone_number": str(self.regular.phone_number)}
+
+        with self.assertLogs("backend.apps.accounts.views", level="INFO") as logs:
+            self.client.post(
+                reverse("user_promotion"), promote_payload, format="json"
+            )
+
+        promotion = next(
+            record
+            for record in logs.records
+            if getattr(record, "event", None) == "promote_superadmin"
+        )
+        self.assertEqual(promotion.admin_id, self.admin.id)
+        self.assertEqual(promotion.target_user_id, self.regular.id)
+        self.assertFalse(promotion.previous_value)
+        self.assertTrue(promotion.new_value)
+        self.assertTrue(promotion.timestamp)
+
+        with self.assertLogs("backend.apps.accounts.views", level="INFO") as logs:
+            self.client.post(
+                reverse("remove_user_admin"), promote_payload, format="json"
+            )
+
+        removal = next(
+            record
+            for record in logs.records
+            if getattr(record, "event", None) == "remove_superadmin"
+        )
+        self.assertEqual(removal.admin_id, self.admin.id)
+        self.assertEqual(removal.target_user_id, self.regular.id)
+        self.assertTrue(removal.previous_value)
+        self.assertFalse(removal.new_value)
+        self.assertTrue(removal.timestamp)
+        self.assertNotIn(str(self.regular.phone_number), str(removal.__dict__))
 

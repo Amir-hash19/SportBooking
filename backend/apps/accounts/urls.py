@@ -37,6 +37,16 @@ urlpatterns = [
         views.RemoveAdminUserView.as_view(),
         name="remove_user_admin",
     ),
+    path(
+        "admin/users/<int:pk>/",
+        views.AdminUserDetailView.as_view(),
+        name="admin-user-detail",
+    ),
+    path(
+        "admin/users/<int:pk>/status/",
+        views.AdminUserStatusView.as_view(),
+        name="admin-user-status",
+    ),
 
     path(
         "admin/requests/<int:pk>/review/",
