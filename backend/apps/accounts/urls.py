@@ -64,5 +64,10 @@ urlpatterns = [
         "admin/list/requests/",
         views.ListUserRequestManagerView.as_view(),
         name="admin-list-request"
-    )
+    ),
+    path(
+        "admin/dashboard/stats/",
+        views.AdminDashboardStatsView.as_view(),
+        name="admin-dashboard-stats"
+    ),
 ]

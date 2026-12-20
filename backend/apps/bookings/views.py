@@ -1,7 +1,8 @@
 import logging
 from datetime import date as date_type
 from datetime import datetime, timedelta, time
-from django.db import IntegrityError
+from django.db import IntegrityError, transaction
+from django.shortcuts import get_object_or_404
 from django.utils import timezone
 from django_filters.rest_framework import DjangoFilterBackend
 from rest_framework.filters import OrderingFilter
@@ -28,6 +29,43 @@ from .models import Booking
 
 from .serializers import BookingCreateSerializer, BookingDetailSerializer, PaymentSerializer
 from .services import cancel_booking, create_booking, get_available_slots, process_mock_payment
+from .filters import AdminBookingFilter
+
+
+logger = logging.getLogger(__name__)
+
+
+def log_admin_booking_action(
+    request,
+    *,
+    event,
+    action,
+    booking_id,
+    previous_status,
+    new_status,
+):
+    """Log a privileged booking action without personal or payment data."""
+    logger.info(
+        "Admin booking management action",
+        extra={
+            "event": event,
+            "admin_id": getattr(request.user, "id", None),
+            "booking_id": booking_id,
+            "action": action,
+            "previous_status": previous_status,
+            "new_status": new_status,
+            "timestamp": timezone.now().isoformat(),
+        },
+    )
+
+
+# Administrative transitions are intentionally narrow. Confirming a booking
+# requires a verified payment via process_mock_payment(); a SuperAdmin must not
+# be able to bypass that rule. Cancelling a confirmed booking would require a
+# refund workflow that does not exist in this codebase.
+ADMIN_BOOKING_TRANSITIONS = {
+    "pending": {"cancelled", "expired"},
+}
 
 
 
@@ -232,7 +270,134 @@ class BookingPayView(APIView):
             return Response({"detail": str(e)}, status=400)
 
         return Response(PaymentSerializer(payment).data)
-    
 
 
-                
+class AdminBookingListView(ListAPIView):
+    """SuperAdmin-only global booking list with pagination and filtering.
+
+    SuperAdmins are deliberately not scoped to their own venue's bookings:
+    the queryset intentionally spans all users and venues.
+    """
+
+    permission_classes = [IsSuperAdmin]
+    serializer_class = serializers.AdminBookingSerializer
+    pagination_class = BookingPagination
+    filter_backends = [
+        DjangoFilterBackend,
+        filters.SearchFilter,
+        OrderingFilter,
+    ]
+    filterset_class = AdminBookingFilter
+    search_fields = [
+        "user__name",
+        "user__last_name",
+        "user__phone_number",
+        "pitch__pitch_name",
+        "pitch__venue__venue_name",
+        "tracking_code",
+    ]
+    ordering_fields = [
+        "booking_date",
+        "start_time",
+        "created_at",
+        "updated_at",
+        "status",
+        "total_price",
+    ]
+    ordering = ["-created_at"]
+
+    def get_queryset(self):
+        return Booking.objects.select_related(
+            "user", "pitch", "pitch__venue", "pitch__venue__manager", "payment"
+        ).all()
+
+
+class AdminBookingDetailView(RetrieveAPIView):
+    """SuperAdmin-only booking detail across all users and venues."""
+
+    permission_classes = [IsSuperAdmin]
+    serializer_class = serializers.AdminBookingDetailSerializer
+
+    def get_queryset(self):
+        return Booking.objects.select_related(
+            "user", "pitch", "pitch__venue", "pitch__venue__manager", "payment"
+        ).all()
+
+
+class AdminBookingStatusView(APIView):
+    """Change a booking status within the existing lifecycle (SuperAdmin only).
+
+    Reuses ``cancel_booking()`` so the existing cancellation rules and
+    notification side effects are preserved. Payment status is never touched.
+    """
+
+    permission_classes = [IsSuperAdmin]
+    serializer_class = serializers.AdminBookingStatusSerializer
+    http_method_names = ["patch", "options"]
+
+    def patch(self, request, pk):
+        booking = get_object_or_404(Booking.objects.all(), pk=pk)
+        serializer = self.serializer_class(data=request.data)
+        serializer.is_valid(raise_exception=True)
+
+        target_status = serializer.validated_data["status"]
+        previous_status = booking.status
+
+        if target_status == previous_status:
+            return Response(
+                {"detail": f"Booking is already {target_status}."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        allowed = ADMIN_BOOKING_TRANSITIONS.get(previous_status, set())
+        if target_status not in allowed:
+            return Response(
+                {
+                    "detail": (
+                        f"Invalid booking status transition: "
+                        f"{previous_status} -> {target_status}."
+                    )
+                },
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        if target_status == "cancelled":
+            try:
+                booking = cancel_booking(booking)
+            except ValueError as exc:
+                return Response({"detail": str(exc)}, status=status.HTTP_409_CONFLICT)
+        elif target_status == "expired":
+            with transaction.atomic():
+                locked = Booking.objects.select_for_update().get(pk=booking.pk)
+                if locked.status != "pending":
+                    return Response(
+                        {"detail": "Booking status changed concurrently."},
+                        status=status.HTTP_409_CONFLICT,
+                    )
+                if locked.expires_at > timezone.now():
+                    return Response(
+                        {"detail": "Booking has not expired yet."},
+                        status=status.HTTP_400_BAD_REQUEST,
+                    )
+                locked.status = "expired"
+                locked.save(update_fields=["status"])
+                booking = locked
+
+        log_admin_booking_action(
+            request,
+            event="admin_booking_status_changed",
+            action=f"set_status_{target_status}",
+            booking_id=booking.id,
+            previous_status=previous_status,
+            new_status=booking.status,
+        )
+
+        return Response(
+            {
+                "message": "Booking status updated.",
+                "booking_id": booking.id,
+                "previous_status": previous_status,
+                "status": booking.status,
+            },
+            status=status.HTTP_200_OK,
+        )

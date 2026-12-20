@@ -1,7 +1,11 @@
 import logging
 
+from datetime import timedelta
+from decimal import Decimal
+
 from django.db import IntegrityError
 from django.db.models import Count, OuterRef, Q, Subquery, Sum
+from django.db.models.functions import TruncDate
 from django.shortcuts import get_object_or_404
 from django.utils import timezone
 from django_filters.rest_framework import DjangoFilterBackend
@@ -17,15 +21,15 @@ from rest_framework.response import Response
 from rest_framework.views import APIView
 from rest_framework_simplejwt.tokens import RefreshToken, TokenError
 
-from backend.apps.bookings.models import Booking
+from backend.apps.bookings.models import Booking, Payment
 from backend.apps.notifications.models import Notification
-from backend.apps.venues.models import Image as PitchImage
+from backend.apps.venues.models import Image as PitchImage, Pitch, Venue
 
 from . import serializers
 from .filters import UserFilter, ComplexManagerRequestFilter
 from .models import UserAccount, Profile, ComplexManagerRequest
 from .paginations import UserPagination
-from .permissions import IsSuperAdmin, is_super_admin
+from .permissions import IsSuperAdmin, is_super_admin, super_admin_count
 from .throttles import UserListThrottle
 
 from drf_spectacular.utils import (
@@ -560,6 +564,141 @@ class DashboardStatsView(APIView):
                 stats, context={"request": request}
             ).data
         )
+
+
+class AdminDashboardStatsView(APIView):
+    """SuperAdmin-only global dashboard overview built from ORM aggregates.
+
+    Every counter is computed with a database-level aggregate; no model
+    instances are loaded for the statistics. Payment figures are explicitly
+    based on mock payment records and are never presented as verified revenue.
+    """
+
+    permission_classes = [IsSuperAdmin]
+
+    @staticmethod
+    def _daily_booking_counts(start, end, tzinfo):
+        """Return ``[{"date": ..., "count": ...}]`` with zero-filled days."""
+        rows = (
+            Booking.objects.filter(created_at__date__range=(start, end))
+            .annotate(day=TruncDate("created_at", tzinfo=tzinfo))
+            .values("day")
+            .annotate(count=Count("id"))
+            .order_by("day")
+        )
+        counts = {row["day"]: row["count"] for row in rows}
+        days = []
+        for offset in range((end - start).days + 1):
+            day = start + timedelta(days=offset)
+            days.append({"date": day, "count": counts.get(day, 0)})
+        return days
+
+    @extend_schema(
+        summary="get SuperAdmin dashboard statistics",
+        responses=serializers.AdminDashboardStatsSerializer,
+    )
+    def get(self, request):
+        today = timezone.localdate()
+        last_7_start = today - timedelta(days=6)
+        last_30_start = today - timedelta(days=29)
+        tzinfo = timezone.get_current_timezone()
+
+        users = UserAccount.objects.aggregate(
+            total_users=Count("id"),
+            active_users=Count("id", filter=Q(is_active=True)),
+            inactive_users=Count("id", filter=Q(is_active=False)),
+            venue_managers=Count("managed_venue"),
+        )
+        users["super_admins"] = super_admin_count()
+
+        applications = ComplexManagerRequest.objects.aggregate(
+            total_applications=Count("id"),
+            pending_applications=Count("id", filter=Q(status="pending")),
+            approved_applications=Count("id", filter=Q(status="approved")),
+            rejected_applications=Count("id", filter=Q(status="rejected")),
+        )
+
+        venues = Venue.objects.aggregate(
+            total_venues=Count("id"),
+            active_venues=Count("id", filter=Q(is_active=True)),
+            inactive_venues=Count("id", filter=Q(is_active=False)),
+            verified_venues=Count("id", filter=Q(is_verified=True)),
+            unverified_venues=Count("id", filter=Q(is_verified=False)),
+        )
+
+        pitches = Pitch.objects.aggregate(
+            total_pitches=Count("id"),
+            active_pitches=Count("id", filter=Q(is_active=True)),
+            inactive_pitches=Count("id", filter=Q(is_active=False)),
+        )
+
+        bookings = Booking.objects.aggregate(
+            total_bookings=Count("id"),
+            pending_bookings=Count("id", filter=Q(status="pending")),
+            confirmed_bookings=Count("id", filter=Q(status="confirmed")),
+            cancelled_bookings=Count("id", filter=Q(status="cancelled")),
+            expired_bookings=Count("id", filter=Q(status="expired")),
+        )
+
+        time_based = {
+            **UserAccount.objects.aggregate(
+                users_registered_today=Count(
+                    "id", filter=Q(date_created__date=today)
+                ),
+                users_registered_last_7_days=Count(
+                    "id", filter=Q(date_created__date__range=(last_7_start, today))
+                ),
+                users_registered_last_30_days=Count(
+                    "id", filter=Q(date_created__date__range=(last_30_start, today))
+                ),
+            ),
+            **Booking.objects.aggregate(
+                bookings_created_today=Count("id", filter=Q(created_at__date=today)),
+                bookings_created_last_7_days=Count(
+                    "id", filter=Q(created_at__date__range=(last_7_start, today))
+                ),
+                bookings_created_last_30_days=Count(
+                    "id", filter=Q(created_at__date__range=(last_30_start, today))
+                ),
+            ),
+        }
+
+        payments = Payment.objects.aggregate(
+            successful_payment_records=Count("id", filter=Q(status="success")),
+            failed_payment_records=Count("id", filter=Q(status="failed")),
+            pending_payment_records=Count("id", filter=Q(status="pending")),
+            mock_paid_amount_total=Sum("amount", filter=Q(status="success")),
+        )
+        payments["mock_paid_amount_total"] = (
+            payments["mock_paid_amount_total"] or Decimal("0")
+        )
+        payments.update(
+            verified_revenue=None,
+            refunded_amount_total=None,
+            refunds_supported=False,
+            is_provider_verified=False,
+            data_source="mock_payment_records",
+        )
+
+        stats = {
+            "users": users,
+            "manager_applications": applications,
+            "venues": venues,
+            "pitches": pitches,
+            "bookings": bookings,
+            "time_based": time_based,
+            "booking_trends": {
+                "last_7_days": self._daily_booking_counts(
+                    last_7_start, today, tzinfo
+                ),
+                "last_30_days": self._daily_booking_counts(
+                    last_30_start, today, tzinfo
+                ),
+            },
+            "payments": payments,
+        }
+
+        return Response(serializers.AdminDashboardStatsSerializer(stats).data)
 
 
 class EditUserProfileView(UpdateAPIView):

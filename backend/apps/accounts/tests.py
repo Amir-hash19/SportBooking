@@ -1,4 +1,4 @@
-from datetime import date, time, timedelta
+from datetime import date, datetime, time, timedelta, timezone as dt_timezone
 from io import BytesIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -17,6 +17,8 @@ from django.contrib.auth.models import Group
 from django.core.cache import cache
 from django.core.files.uploadedfile import SimpleUploadedFile
 from django.test import override_settings
+from django.test.utils import CaptureQueriesContext
+from django.db import connection
 from django.utils import timezone
 from PIL import Image as PILImage
 
@@ -1479,4 +1481,347 @@ class AdminUserManagementTests(APITestCase):
         self.assertFalse(removal.new_value)
         self.assertTrue(removal.timestamp)
         self.assertNotIn(str(self.regular.phone_number), str(removal.__dict__))
+
+
+class AdminDashboardStatsTests(APITestCase):
+    """Phase 6 coverage for the SuperAdmin dashboard overview endpoint."""
+
+    SENSITIVE_VALUES = (
+        "password",
+        "national_id",
+        "phone_number",
+        "last_login",
+        "user_permissions",
+        "transaction_id",
+    )
+    DEFAULT_USER = object()
+
+    def setUp(self):
+        cache.clear()
+        self.url = reverse("admin-dashboard-stats")
+        self.today = timezone.localdate()
+
+        self.super_group, _ = Group.objects.get_or_create(name="SuperAdmin")
+        self.admin = self.make_user("dashadmin", "+989160000001")
+        self.admin.groups.add(self.super_group)
+        self.desynced = self.make_user("dashdesynced", "+989160000002")
+        self.desynced.is_superuser = True
+        self.desynced.save()
+        self.regular = self.make_user("dashregular", "+989160000003")
+        self.manager1 = self.make_user(
+            "dashmanager1", "+989160000004", is_complex_manager=True
+        )
+        self.inactive = self.make_user("dashinactive", "+989160000005")
+        self.inactive.is_active = False
+        self.inactive.save()
+        self.manager2 = self.make_user(
+            "dashmanager2", "+989160000006", is_complex_manager=True
+        )
+        self.rejected_user = self.make_user("dashrejected", "+989160000007")
+
+        self.venue1 = self.make_venue(
+            self.manager1, "Dash Venue One", "09160000001", "dash-venue-one",
+            is_active=True, is_verified=True,
+        )
+        self.venue2 = self.make_venue(
+            self.manager2, "Dash Venue Two", "09160000002", "dash-venue-two",
+            is_active=False, is_verified=False,
+        )
+        self.pitch1 = self.make_pitch(self.venue1, "Dash Pitch One", True)
+        self.pitch2 = self.make_pitch(self.venue2, "Dash Pitch Two", False)
+
+        ComplexManagerRequest.objects.create(user=self.manager1, status="approved")
+        ComplexManagerRequest.objects.create(user=self.manager2, status="pending")
+        ComplexManagerRequest.objects.create(user=self.rejected_user, status="rejected")
+
+        self.pending = self.make_booking(self.regular, self.pitch1, "pending")
+        self.confirmed = self.make_booking(self.regular, self.pitch2, "confirmed")
+        self.cancelled = self.make_booking(self.regular, self.pitch1, "cancelled")
+        self.expired = self.make_booking(self.regular, self.pitch2, "expired")
+
+        Payment.objects.create(
+            booking=self.pending, status="pending", amount=1000,
+            transaction_id="dash-pending-tx",
+        )
+        Payment.objects.create(
+            booking=self.confirmed, status="success", amount=5000,
+            transaction_id="dash-success-tx",
+        )
+        Payment.objects.create(
+            booking=self.cancelled, status="failed", amount=7000,
+            transaction_id="dash-failed-tx",
+        )
+
+    def make_user(self, name, phone_number, **extra):
+        return User.objects.create_user(
+            name=name,
+            last_name=f"{name}-last",
+            phone_number=phone_number,
+            email=f"{name}@example.com",
+            password="testpassword123",
+            **extra,
+        )
+
+    def make_venue(self, manager, venue_name, phone, slug, **extra):
+        return Venue.objects.create(
+            manager=manager,
+            venue_name=venue_name,
+            address="Tehran",
+            phone=phone,
+            slug=slug,
+            **extra,
+        )
+
+    def make_pitch(self, venue, pitch_name, is_active):
+        return Pitch.objects.create(
+            venue=venue,
+            pitch_name=pitch_name,
+            sport_type="football",
+            surface_type="grass",
+            price_per_hour=1000,
+            is_active=is_active,
+        )
+
+    def make_booking(self, user, pitch, booking_status):
+        return Booking.objects.create(
+            user=user,
+            pitch=pitch,
+            booking_date=self.today + timedelta(days=1),
+            start_time=time(10, 0),
+            end_time=time(11, 0),
+            status=booking_status,
+            total_price=1000,
+        )
+
+    def get_stats(self, user=DEFAULT_USER):
+        authenticated_user = self.admin if user is self.DEFAULT_USER else user
+        self.client.force_authenticate(user=authenticated_user)
+        return self.client.get(self.url)
+
+    # ---------- Permissions ----------
+
+    def test_dashboard_permissions(self):
+        cases = (
+            (None, status.HTTP_401_UNAUTHORIZED),
+            (self.regular, status.HTTP_403_FORBIDDEN),
+            (self.manager1, status.HTTP_403_FORBIDDEN),
+            (self.desynced, status.HTTP_403_FORBIDDEN),
+        )
+        for user, expected in cases:
+            with self.subTest(user=user):
+                self.assertEqual(self.get_stats(user).status_code, expected)
+
+        self.assertEqual(self.get_stats(self.admin).status_code, status.HTTP_200_OK)
+
+    # ---------- Aggregate correctness ----------
+
+    def test_user_and_superadmin_aggregates(self):
+        data = self.get_stats().data
+
+        self.assertEqual(data["users"]["total_users"], 7)
+        self.assertEqual(data["users"]["active_users"], 6)
+        self.assertEqual(data["users"]["inactive_users"], 1)
+        self.assertEqual(data["users"]["venue_managers"], 2)
+        self.assertEqual(data["users"]["super_admins"], 1)
+
+    def test_manager_application_aggregates(self):
+        data = self.get_stats().data["manager_applications"]
+
+        self.assertEqual(data, {
+            "total_applications": 3,
+            "pending_applications": 1,
+            "approved_applications": 1,
+            "rejected_applications": 1,
+        })
+
+    def test_venue_and_pitch_aggregates(self):
+        data = self.get_stats().data
+
+        self.assertEqual(data["venues"], {
+            "total_venues": 2,
+            "active_venues": 1,
+            "inactive_venues": 1,
+            "verified_venues": 1,
+            "unverified_venues": 1,
+        })
+        self.assertEqual(data["pitches"], {
+            "total_pitches": 2,
+            "active_pitches": 1,
+            "inactive_pitches": 1,
+        })
+
+    def test_booking_aggregates(self):
+        self.assertEqual(self.get_stats().data["bookings"], {
+            "total_bookings": 4,
+            "pending_bookings": 1,
+            "confirmed_bookings": 1,
+            "cancelled_bookings": 1,
+            "expired_bookings": 1,
+        })
+
+    # ---------- Time-based metrics ----------
+
+    def test_time_based_counts_for_today_7_and_30_days(self):
+        User.objects.filter(pk=self.regular.pk).update(
+            date_created=timezone.make_aware(
+                datetime.combine(self.today - timedelta(days=3), time(12, 0))
+            )
+        )
+        User.objects.filter(pk=self.inactive.pk).update(
+            date_created=timezone.make_aware(
+                datetime.combine(self.today - timedelta(days=10), time(12, 0))
+            )
+        )
+        User.objects.filter(pk=self.desynced.pk).update(
+            date_created=timezone.make_aware(
+                datetime.combine(self.today - timedelta(days=40), time(12, 0))
+            )
+        )
+        Booking.objects.filter(pk=self.confirmed.pk).update(
+            created_at=timezone.make_aware(
+                datetime.combine(self.today - timedelta(days=3), time(12, 0))
+            )
+        )
+        Booking.objects.filter(pk=self.cancelled.pk).update(
+            created_at=timezone.make_aware(
+                datetime.combine(self.today - timedelta(days=10), time(12, 0))
+            )
+        )
+        Booking.objects.filter(pk=self.expired.pk).update(
+            created_at=timezone.make_aware(
+                datetime.combine(self.today - timedelta(days=40), time(12, 0))
+            )
+        )
+
+        data = self.get_stats().data["time_based"]
+
+        self.assertEqual(data["users_registered_today"], 4)
+        self.assertEqual(data["users_registered_last_7_days"], 5)
+        self.assertEqual(data["users_registered_last_30_days"], 6)
+        self.assertEqual(data["bookings_created_today"], 1)
+        self.assertEqual(data["bookings_created_last_7_days"], 2)
+        self.assertEqual(data["bookings_created_last_30_days"], 3)
+
+    @override_settings(TIME_ZONE="Asia/Tehran")
+    def test_timezone_boundary_uses_configured_timezone(self):
+        local_tz = timezone.get_current_timezone()
+        local_today = timezone.localdate()
+        # 00:30 in Tehran is 21:00 on the previous UTC calendar day.
+        boundary = datetime.combine(local_today, time(0, 30), tzinfo=local_tz)
+        utc_boundary = boundary.astimezone(dt_timezone.utc)
+        self.assertNotEqual(utc_boundary.date(), local_today)
+
+        Booking.objects.filter(pk=self.pending.pk).update(created_at=utc_boundary)
+
+        tehran = self.get_stats().data
+        self.assertEqual(tehran["time_based"]["bookings_created_today"], 4)
+        self.assertEqual(tehran["booking_trends"]["last_7_days"][-1]["count"], 4)
+
+        with override_settings(TIME_ZONE="UTC"):
+            utc = self.get_stats().data
+            self.assertEqual(utc["time_based"]["bookings_created_today"], 3)
+
+    # ---------- Trends ----------
+
+    def test_booking_trends_include_zero_days_and_consistent_dates(self):
+        trends = self.get_stats().data["booking_trends"]
+
+        self.assertIn("last_7_days", trends)
+        self.assertIn("last_30_days", trends)
+        self.assertEqual(len(trends["last_7_days"]), 7)
+        self.assertEqual(len(trends["last_30_days"]), 30)
+
+        for key, expected_days in (("last_7_days", 7), ("last_30_days", 30)):
+            points = trends[key]
+            self.assertEqual(points[-1]["date"], self.today.isoformat())
+            self.assertEqual(points[-1]["count"], 4)
+            self.assertEqual(points[0]["date"],
+                             (self.today - timedelta(days=expected_days - 1)).isoformat())
+            self.assertEqual(sum(point["count"] for point in points), 4)
+            self.assertTrue(all(
+                point["count"] == 0 for point in points[:-1]
+            ))
+            for point in points:
+                self.assertEqual(
+                    date.fromisoformat(point["date"]).isoformat(), point["date"]
+                )
+
+    # ---------- Payment safety ----------
+
+    def test_payment_metrics_use_only_successful_mock_records(self):
+        data = self.get_stats().data["payments"]
+
+        self.assertEqual(data["successful_payment_records"], 1)
+        self.assertEqual(data["failed_payment_records"], 1)
+        self.assertEqual(data["pending_payment_records"], 1)
+        self.assertEqual(data["mock_paid_amount_total"], "5000")
+        self.assertIsNone(data["verified_revenue"])
+        self.assertIsNone(data["refunded_amount_total"])
+        self.assertFalse(data["refunds_supported"])
+        self.assertFalse(data["is_provider_verified"])
+        self.assertEqual(data["data_source"], "mock_payment_records")
+
+    # ---------- General ----------
+
+    def test_empty_database_returns_zeros_and_stable_structure(self):
+        Booking.objects.all().delete()
+        Venue.objects.all().delete()
+        Pitch.objects.all().delete()
+        ComplexManagerRequest.objects.all().delete()
+        User.objects.exclude(pk=self.admin.pk).delete()
+
+        data = self.get_stats().data
+
+        self.assertEqual(data["users"], {
+            "total_users": 1,
+            "active_users": 1,
+            "inactive_users": 0,
+            "venue_managers": 0,
+            "super_admins": 1,
+        })
+        for group in ("manager_applications", "venues", "pitches", "bookings"):
+            self.assertTrue(all(value == 0 for value in data[group].values()))
+        self.assertEqual(data["time_based"]["users_registered_today"], 1)
+        self.assertEqual(
+            data["time_based"]["users_registered_last_7_days"], 1
+        )
+        self.assertEqual(
+            data["time_based"]["users_registered_last_30_days"], 1
+        )
+        for key in ("bookings_created_today", "bookings_created_last_7_days",
+                    "bookings_created_last_30_days"):
+            self.assertEqual(data["time_based"][key], 0)
+        for key in ("last_7_days", "last_30_days"):
+            self.assertTrue(all(
+                point["count"] == 0 for point in data["booking_trends"][key]
+            ))
+        self.assertEqual(data["payments"]["successful_payment_records"], 0)
+        self.assertEqual(data["payments"]["mock_paid_amount_total"], "0")
+
+    def test_response_structure_and_no_sensitive_data(self):
+        response = self.get_stats()
+        data = response.data
+
+        self.assertEqual(
+            set(data),
+            {
+                "users", "manager_applications", "venues", "pitches",
+                "bookings", "time_based", "booking_trends", "payments",
+            },
+        )
+        payload = str(data)
+        for sensitive in self.SENSITIVE_VALUES:
+            self.assertNotIn(sensitive, payload)
+        for user in (self.admin, self.regular, self.manager1):
+            self.assertNotIn(str(user.phone_number), payload)
+            self.assertNotIn(user.email, payload)
+
+    def test_query_count_stays_bounded(self):
+        self.client.force_authenticate(self.admin)
+
+        with CaptureQueriesContext(connection) as captured:
+            response = self.client.get(self.url)
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertLessEqual(len(captured.captured_queries), 15)
 

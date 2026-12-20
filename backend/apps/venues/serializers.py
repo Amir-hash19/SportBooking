@@ -29,7 +29,9 @@ class CreateVenueSerializer(serializers.ModelSerializer):
         "facilities", "rules", 
         "cancellation_policy",
         "is_active"]
-        read_only_fields = ["id", "slug"]
+        # is_active/is_verified are SuperAdmin-controlled administrative
+        # fields; managers must not be able to self-activate a venue.
+        read_only_fields = ["id", "slug", "is_active", "is_verified"]
 
     def validate(self, attrs):
         """
@@ -252,6 +254,141 @@ class PitchAdminListSerializer(PitchListSerializer):
     """
     class Meta(PitchListSerializer.Meta):
         fields = PitchListSerializer.Meta.fields + ["is_active","created_at","updated_at"]
-        
 
-  
+
+class AdminVenuePitchSummarySerializer(serializers.ModelSerializer):
+    """Lightweight pitch summary embedded in the admin venue detail view."""
+
+    class Meta:
+        model = Pitch
+        fields = ["id", "pitch_name", "sport_type", "is_active"]
+
+
+class AdminVenueSerializer(serializers.ModelSerializer):
+    """
+    Read-only SuperAdmin view of a venue.
+
+    Includes manager contact details needed for administration while
+    excluding sensitive authentication data (password, national id,
+    permissions, role flags, tokens).
+    """
+
+    manager_id = serializers.IntegerField(source="manager.id", read_only=True)
+    manager_name = serializers.CharField(source="manager.name", read_only=True)
+    manager_last_name = serializers.CharField(source="manager.last_name", read_only=True)
+    manager_phone = serializers.CharField(source="manager.phone_number", read_only=True)
+    manager_email = serializers.CharField(
+        source="manager.email", read_only=True, allow_null=True
+    )
+
+    class Meta:
+        model = Venue
+        fields = [
+            "id",
+            "slug",
+            "venue_name",
+            "description",
+            "address",
+            "phone",
+            "facilities",
+            "rules",
+            "cancellation_policy",
+            "is_active",
+            "is_verified",
+            "created_at",
+            "updated_at",
+            "manager_id",
+            "manager_name",
+            "manager_last_name",
+            "manager_phone",
+            "manager_email",
+        ]
+        read_only_fields = fields
+
+
+class AdminVenueDetailSerializer(AdminVenueSerializer):
+    """Admin venue detail with a summary of the venue's pitches."""
+
+    pitches = AdminVenuePitchSummarySerializer(many=True, read_only=True)
+
+    class Meta(AdminVenueSerializer.Meta):
+        fields = AdminVenueSerializer.Meta.fields + ["pitches"]
+
+
+class AdminPitchSerializer(serializers.ModelSerializer):
+    """
+    Read-only SuperAdmin view of a pitch across all venues.
+
+    Includes venue and owning-manager contact details while excluding
+    sensitive user authentication fields.
+    """
+
+    venue_id = serializers.IntegerField(read_only=True)
+    venue_name = serializers.CharField(source="venue.venue_name", read_only=True)
+    venue_is_active = serializers.BooleanField(source="venue.is_active", read_only=True)
+    venue_is_verified = serializers.BooleanField(source="venue.is_verified", read_only=True)
+    owner_id = serializers.IntegerField(source="venue.manager.id", read_only=True)
+    owner_name = serializers.CharField(source="venue.manager.name", read_only=True)
+    owner_last_name = serializers.CharField(source="venue.manager.last_name", read_only=True)
+    owner_phone = serializers.CharField(source="venue.manager.phone_number", read_only=True)
+    owner_email = serializers.CharField(
+        source="venue.manager.email", read_only=True, allow_null=True
+    )
+
+    class Meta:
+        model = Pitch
+        fields = [
+            "id",
+            "venue_id",
+            "venue_name",
+            "venue_is_active",
+            "venue_is_verified",
+            "owner_id",
+            "owner_name",
+            "owner_last_name",
+            "owner_phone",
+            "owner_email",
+            "pitch_name",
+            "sport_type",
+            "surface_type",
+            "capacity",
+            "price_per_hour",
+            "weekend_price",
+            "has_lighting",
+            "has_changing_room",
+            "has_parking",
+            "has_cafeteria",
+            "is_active",
+            "created_at",
+            "updated_at",
+        ]
+        read_only_fields = fields
+
+
+class AdminPitchDetailSerializer(AdminPitchSerializer):
+    """Admin pitch detail including its weekly schedules."""
+
+    schedules = PitchScheduleSerializer(many=True, read_only=True)
+
+    class Meta(AdminPitchSerializer.Meta):
+        fields = AdminPitchSerializer.Meta.fields + ["schedules"]
+
+
+class AdminVenueStatusSerializer(serializers.Serializer):
+    """Validate a SuperAdmin venue status decision."""
+
+    is_active = serializers.BooleanField(required=False)
+    is_verified = serializers.BooleanField(required=False)
+
+    def validate(self, attrs):
+        if not attrs:
+            raise serializers.ValidationError(
+                "At least one of is_active or is_verified is required."
+            )
+        return attrs
+
+
+class AdminPitchStatusSerializer(serializers.Serializer):
+    """Validate a SuperAdmin pitch activation decision."""
+
+    is_active = serializers.BooleanField()

@@ -617,3 +617,116 @@ class DashboardStatsSerializer(serializers.Serializer):
     next_upcoming_booking = BookingDetailSerializer(read_only=True, allow_null=True)
     total_paid = serializers.DecimalField(max_digits=15, decimal_places=0)
     unread_notifications_count = serializers.IntegerField()
+
+
+class AdminDashboardUsersSerializer(serializers.Serializer):
+    """User counters. Each counter is computed independently.
+
+    ``venue_managers`` counts users that currently own a venue through the
+    ``Venue.manager`` OneToOne relation (not the ``is_complex_manager`` flag).
+    ``super_admins`` comes from the authoritative SuperAdmin group membership.
+    """
+
+    total_users = serializers.IntegerField()
+    active_users = serializers.IntegerField()
+    inactive_users = serializers.IntegerField()
+    venue_managers = serializers.IntegerField()
+    super_admins = serializers.IntegerField()
+
+
+class AdminDashboardManagerRequestsSerializer(serializers.Serializer):
+    """ComplexManagerRequest counters using the model's Status values."""
+
+    total_applications = serializers.IntegerField()
+    pending_applications = serializers.IntegerField()
+    approved_applications = serializers.IntegerField()
+    rejected_applications = serializers.IntegerField()
+
+
+class AdminDashboardVenuesSerializer(serializers.Serializer):
+    """Venue counters from the actual ``is_active`` / ``is_verified`` fields."""
+
+    total_venues = serializers.IntegerField()
+    active_venues = serializers.IntegerField()
+    inactive_venues = serializers.IntegerField()
+    verified_venues = serializers.IntegerField()
+    unverified_venues = serializers.IntegerField()
+
+
+class AdminDashboardPitchesSerializer(serializers.Serializer):
+    """Pitch counters from the actual ``is_active`` field."""
+
+    total_pitches = serializers.IntegerField()
+    active_pitches = serializers.IntegerField()
+    inactive_pitches = serializers.IntegerField()
+
+
+class AdminDashboardBookingsSerializer(serializers.Serializer):
+    """Booking counters from ``Booking.STATUS_CHOICES`` only."""
+
+    total_bookings = serializers.IntegerField()
+    pending_bookings = serializers.IntegerField()
+    confirmed_bookings = serializers.IntegerField()
+    cancelled_bookings = serializers.IntegerField()
+    expired_bookings = serializers.IntegerField()
+
+
+class AdminDashboardTimeStatsSerializer(serializers.Serializer):
+    """Registration and booking-creation counts for calendar windows.
+
+    "Today" is ``timezone.localdate()``. The 7/30-day windows are inclusive
+    calendar-day ranges ending today (today-6..today and today-29..today),
+    aligned with the booking trend buckets.
+    """
+
+    users_registered_today = serializers.IntegerField()
+    users_registered_last_7_days = serializers.IntegerField()
+    users_registered_last_30_days = serializers.IntegerField()
+    bookings_created_today = serializers.IntegerField()
+    bookings_created_last_7_days = serializers.IntegerField()
+    bookings_created_last_30_days = serializers.IntegerField()
+
+
+class AdminDashboardTrendPointSerializer(serializers.Serializer):
+    """One day of a booking trend: ISO date and booking count (0 if none)."""
+
+    date = serializers.DateField()
+    count = serializers.IntegerField()
+
+
+class AdminDashboardPaymentsSerializer(serializers.Serializer):
+    """Payment counters and mock-only amount totals.
+
+    ``mock_paid_amount_total`` sums ``Payment.amount`` only for records the
+    existing business logic treats as successfully paid (``status="success"``),
+    matching the user dashboard's ``total_paid`` rule. It is NOT provider
+    verified revenue. ``verified_revenue`` and ``refunded_amount_total`` are
+    null because no provider verification or refund system exists.
+    """
+
+    successful_payment_records = serializers.IntegerField()
+    failed_payment_records = serializers.IntegerField()
+    pending_payment_records = serializers.IntegerField()
+    mock_paid_amount_total = serializers.DecimalField(max_digits=15, decimal_places=0)
+    verified_revenue = serializers.DecimalField(
+        max_digits=15, decimal_places=0, allow_null=True
+    )
+    refunded_amount_total = serializers.DecimalField(
+        max_digits=15, decimal_places=0, allow_null=True
+    )
+    refunds_supported = serializers.BooleanField()
+    is_provider_verified = serializers.BooleanField()
+    data_source = serializers.CharField()
+
+
+class AdminDashboardStatsSerializer(serializers.Serializer):
+    """Complete SuperAdmin dashboard overview (all groups aggregate-only)."""
+
+    users = AdminDashboardUsersSerializer()
+    manager_applications = AdminDashboardManagerRequestsSerializer()
+    venues = AdminDashboardVenuesSerializer()
+    pitches = AdminDashboardPitchesSerializer()
+    bookings = AdminDashboardBookingsSerializer()
+    time_based = AdminDashboardTimeStatsSerializer()
+    booking_trends = serializers.DictField(child=AdminDashboardTrendPointSerializer(many=True))
+    payments = AdminDashboardPaymentsSerializer()
