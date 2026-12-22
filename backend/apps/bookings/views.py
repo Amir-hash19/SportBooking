@@ -336,52 +336,51 @@ class AdminBookingStatusView(APIView):
     http_method_names = ["patch", "options"]
 
     def patch(self, request, pk):
-        booking = get_object_or_404(Booking.objects.all(), pk=pk)
         serializer = self.serializer_class(data=request.data)
         serializer.is_valid(raise_exception=True)
-
         target_status = serializer.validated_data["status"]
-        previous_status = booking.status
 
-        if target_status == previous_status:
-            return Response(
-                {"detail": f"Booking is already {target_status}."},
-                status=status.HTTP_400_BAD_REQUEST,
+        with transaction.atomic():
+            booking = get_object_or_404(
+                Booking.objects.select_for_update(), pk=pk
             )
+            previous_status = booking.status
 
-        allowed = ADMIN_BOOKING_TRANSITIONS.get(previous_status, set())
-        if target_status not in allowed:
-            return Response(
-                {
-                    "detail": (
-                        f"Invalid booking status transition: "
-                        f"{previous_status} -> {target_status}."
-                    )
-                },
-                status=status.HTTP_400_BAD_REQUEST,
-            )
+            if target_status == previous_status:
+                return Response(
+                    {"detail": f"Booking is already {target_status}."},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
 
-        if target_status == "cancelled":
-            try:
-                booking = cancel_booking(booking)
-            except ValueError as exc:
-                return Response({"detail": str(exc)}, status=status.HTTP_409_CONFLICT)
-        elif target_status == "expired":
-            with transaction.atomic():
-                locked = Booking.objects.select_for_update().get(pk=booking.pk)
-                if locked.status != "pending":
+            allowed = ADMIN_BOOKING_TRANSITIONS.get(previous_status, set())
+            if target_status not in allowed:
+                return Response(
+                    {
+                        "detail": (
+                            f"Invalid booking status transition: "
+                            f"{previous_status} -> {target_status}."
+                        )
+                    },
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+
+            if target_status == "cancelled":
+                try:
+                    # cancel_booking() performs its own atomic lock and enforces
+                    # the pending/expiry rules. Call it after the transition check.
+                    booking = cancel_booking(booking)
+                except ValueError as exc:
                     return Response(
-                        {"detail": "Booking status changed concurrently."},
-                        status=status.HTTP_409_CONFLICT,
+                        {"detail": str(exc)}, status=status.HTTP_409_CONFLICT
                     )
-                if locked.expires_at > timezone.now():
+            elif target_status == "expired":
+                if booking.expires_at > timezone.now():
                     return Response(
                         {"detail": "Booking has not expired yet."},
                         status=status.HTTP_400_BAD_REQUEST,
                     )
-                locked.status = "expired"
-                locked.save(update_fields=["status"])
-                booking = locked
+                booking.status = "expired"
+                booking.save(update_fields=["status", "updated_at"])
 
         log_admin_booking_action(
             request,

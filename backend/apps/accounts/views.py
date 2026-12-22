@@ -3,7 +3,7 @@ import logging
 from datetime import timedelta
 from decimal import Decimal
 
-from django.db import IntegrityError
+from django.db import IntegrityError, transaction
 from django.db.models import Count, OuterRef, Q, Subquery, Sum
 from django.db.models.functions import TruncDate
 from django.shortcuts import get_object_or_404
@@ -29,7 +29,7 @@ from . import serializers
 from .filters import UserFilter, ComplexManagerRequestFilter
 from .models import UserAccount, Profile, ComplexManagerRequest
 from .paginations import UserPagination
-from .permissions import IsSuperAdmin, is_super_admin, super_admin_count
+from .permissions import IsSuperAdmin, SUPER_ADMIN_GROUP, is_super_admin, super_admin_count
 from .throttles import UserListThrottle
 
 from drf_spectacular.utils import (
@@ -241,11 +241,11 @@ class LoginView(APIView):
             )
         
         logger.info(
-            "User login Successful",
+            "User login successful",
             extra={
-                "user_id":user.id,
-                "phone_number": user.phone_number
-            }
+                "event": "user_login_success",
+                "user_id": user.id,
+            },
         )
 
         return Response(
@@ -478,20 +478,36 @@ class AdminUserStatusView(APIView):
     http_method_names = ["patch", "options"]
 
     def patch(self, request, pk):
-        target_user = get_object_or_404(UserAccount.objects.all(), pk=pk)
+        with transaction.atomic():
+            target_user = get_object_or_404(
+                UserAccount.objects.select_for_update().prefetch_related("groups"),
+                pk=pk,
+            )
 
-        serializer = self.serializer_class(
-            data=request.data,
-            context={"request": request, "target_user": target_user},
-        )
-        serializer.is_valid(raise_exception=True)
+            serializer = self.serializer_class(
+                data=request.data,
+                context={"request": request, "target_user": target_user},
+            )
+            serializer.is_valid(raise_exception=True)
 
-        previous_value = target_user.is_active
-        new_value = serializer.validated_data["is_active"]
+            previous_value = target_user.is_active
+            new_value = serializer.validated_data["is_active"]
 
-        if previous_value != new_value:
-            target_user.is_active = new_value
-            target_user.save(update_fields=["is_active", "updated_at"])
+            # Re-check the last-SuperAdmin invariant under row lock.
+            if (
+                previous_value
+                and not new_value
+                and target_user.groups.filter(name=SUPER_ADMIN_GROUP).exists()
+                and super_admin_count() <= 1
+            ):
+                return Response(
+                    {"is_active": ["Cannot deactivate the last SuperAdmin."]},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+
+            if previous_value != new_value:
+                target_user.is_active = new_value
+                target_user.save(update_fields=["is_active", "updated_at"])
 
         action = "activate" if new_value else "deactivate"
         log_admin_user_action(
@@ -793,29 +809,27 @@ class ChangePasswordView(APIView):
             user = request.user
 
             if not user.check_password(serializer.validated_data["old_password"]):
+                logger.warning(
+                    "Password change failed due to incorrect old password",
+                    extra={
+                        "event": "password_change_failed",
+                        "user_id": user.id,
+                    },
+                )
                 return Response(
                     {"detail": "Old password is incorrect"},
                     status=status.HTTP_409_CONFLICT,
                 )
-            
-            logger.warning(
-                "Password Change failed due to incorrect old password",
-                extra={
-                    "event":"password_change_faild",
-                    "user_id":user.id
-                }
-            )
 
             user.set_password(serializer.validated_data["new_password"])
-            user.save()
+            user.save(update_fields=["password"])
 
             logger.info(
-                "Password Changed Successfully",
+                "Password changed successfully",
                 extra={
-                    "event":"password_changed",
-                    "user_id":user.id,
-                    "phone_number": str(user.phone_number)
-                }
+                    "event": "password_changed",
+                    "user_id": user.id,
+                },
             )
 
             return Response(
@@ -894,13 +908,17 @@ class ReviewUserManagerRequestView(UpdateAPIView):
         # contract for both PUT and PATCH.
         kwargs.pop("partial", None)
 
-        instance = self.get_object()
-        self.check_object_permissions(request, instance)
+        with transaction.atomic():
+            instance = get_object_or_404(
+                ComplexManagerRequest.objects.select_for_update().select_related("user"),
+                pk=kwargs.get(self.lookup_field),
+            )
+            self.check_object_permissions(request, instance)
 
-        previous_status = instance.status
-        serializer = self.get_serializer(instance, data=request.data, partial=True)
-        serializer.is_valid(raise_exception=True)
-        application = serializer.save()
+            previous_status = instance.status
+            serializer = self.get_serializer(instance, data=request.data, partial=True)
+            serializer.is_valid(raise_exception=True)
+            application = serializer.save()
 
         logger.info(
             "Manager application reviewed",

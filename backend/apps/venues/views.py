@@ -2,7 +2,7 @@ import logging
 
 from datetime import datetime, timedelta, date as date_type
 from datetime import datetime, timedelta, time
-from django.db import IntegrityError
+from django.db import IntegrityError, transaction
 from django.shortcuts import get_object_or_404
 from django.utils import timezone
 from django.utils.decorators import method_decorator
@@ -265,21 +265,24 @@ class AdminVenueStatusView(APIView):
     http_method_names = ["patch", "options"]
 
     def patch(self, request, pk):
-        venue = get_object_or_404(Venue.objects.all(), pk=pk)
-        serializer = self.serializer_class(data=request.data)
-        serializer.is_valid(raise_exception=True)
+        with transaction.atomic():
+            venue = get_object_or_404(
+                Venue.objects.select_for_update(), pk=pk
+            )
+            serializer = self.serializer_class(data=request.data)
+            serializer.is_valid(raise_exception=True)
 
-        changes = {}
-        for field_name in ("is_active", "is_verified"):
-            if field_name in serializer.validated_data:
-                new_value = serializer.validated_data[field_name]
-                old_value = getattr(venue, field_name)
-                if old_value != new_value:
-                    setattr(venue, field_name, new_value)
-                    changes[field_name] = (old_value, new_value)
+            changes = {}
+            for field_name in ("is_active", "is_verified"):
+                if field_name in serializer.validated_data:
+                    new_value = serializer.validated_data[field_name]
+                    old_value = getattr(venue, field_name)
+                    if old_value != new_value:
+                        setattr(venue, field_name, new_value)
+                        changes[field_name] = (old_value, new_value)
 
-        if changes:
-            venue.save(update_fields=list(changes.keys()) + ["updated_at"])
+            if changes:
+                venue.save(update_fields=list(changes.keys()) + ["updated_at"])
 
         for field_name, (old_value, new_value) in changes.items():
             log_admin_venue_action(
@@ -347,16 +350,19 @@ class AdminPitchStatusView(APIView):
     http_method_names = ["patch", "options"]
 
     def patch(self, request, pk):
-        pitch = get_object_or_404(Pitch.objects.all(), pk=pk)
-        serializer = self.serializer_class(data=request.data)
-        serializer.is_valid(raise_exception=True)
+        with transaction.atomic():
+            pitch = get_object_or_404(
+                Pitch.objects.select_for_update(), pk=pk
+            )
+            serializer = self.serializer_class(data=request.data)
+            serializer.is_valid(raise_exception=True)
 
-        previous_value = pitch.is_active
-        new_value = serializer.validated_data["is_active"]
+            previous_value = pitch.is_active
+            new_value = serializer.validated_data["is_active"]
 
-        if previous_value != new_value:
-            pitch.is_active = new_value
-            pitch.save(update_fields=["is_active", "updated_at"])
+            if previous_value != new_value:
+                pitch.is_active = new_value
+                pitch.save(update_fields=["is_active", "updated_at"])
 
         log_admin_venue_action(
             request,

@@ -194,9 +194,20 @@ class AddAdminUserSerializer(serializers.Serializer):
         user = validated_data["phone_number"]
         group = get_super_admin_group_or_error()
 
-        user.groups.add(group)
-
-        return user
+        with transaction.atomic():
+            # Lock current SuperAdmin members to serialize membership changes.
+            list(
+                UserAccount.objects.select_for_update()
+                .filter(groups=group)
+                .order_by("id")
+            )
+            locked_user = UserAccount.objects.select_for_update().get(pk=user.pk)
+            if locked_user.groups.filter(pk=group.pk).exists():
+                raise serializers.ValidationError(
+                    {"phone_number": "User is already a SuperAdmin."}
+                )
+            locked_user.groups.add(group)
+            return locked_user
 
 
 
@@ -472,9 +483,25 @@ class RemoveAdminUserSerializer(serializers.Serializer):
         user = self.validated_data["phone_number"]
         group = get_super_admin_group_or_error()
 
-        user.groups.remove(group)
-
-        return user
+        with transaction.atomic():
+            # Lock the full SuperAdmin set so the last-admin invariant is atomic.
+            super_admin_ids = list(
+                UserAccount.objects.select_for_update()
+                .filter(groups=group)
+                .order_by("id")
+                .values_list("id", flat=True)
+            )
+            locked_user = UserAccount.objects.select_for_update().get(pk=user.pk)
+            if locked_user.id not in super_admin_ids:
+                raise serializers.ValidationError(
+                    {"phone_number": "User is Not SuperAdmin."}
+                )
+            if len(super_admin_ids) <= 1:
+                raise serializers.ValidationError(
+                    {"phone_number": "Cannot remove the last SuperAdmin."}
+                )
+            locked_user.groups.remove(group)
+            return locked_user
 
 
 
