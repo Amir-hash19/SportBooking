@@ -7,6 +7,7 @@ import { AuthProvider } from './lib/auth/AuthProvider'
 import { AdminApplicationDetailPage } from './pages/admin/AdminApplicationDetailPage'
 import { AdminApplicationsPage } from './pages/admin/AdminApplicationsPage'
 import { AdminDashboardPage } from './pages/admin/AdminDashboardPage'
+import { AdminUsersPage } from './pages/admin/AdminUsersPage'
 import { BookingDetailPage } from './pages/BookingDetailPage'
 import { DashboardPage } from './pages/DashboardPage'
 import { LandingPage } from './pages/LandingPage'
@@ -55,6 +56,7 @@ function App() {
             }
           >
             <Route index element={<AdminDashboardPage />} />
+            <Route path="users" element={<AdminUsersPage />} />
             <Route path="applications" element={<AdminApplicationsPage />} />
             <Route
               path="applications/:id"

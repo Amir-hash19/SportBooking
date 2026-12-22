@@ -27,7 +27,7 @@ type AdminNavItem = {
 const adminNavItems: AdminNavItem[] = [
   { label: 'Overview', icon: LayoutGrid, to: '/admin', end: true },
   { label: 'Applications', icon: ClipboardCheck, to: '/admin/applications' },
-  { label: 'Users', icon: Users, hint: 'Soon' },
+  { label: 'Users', icon: Users, to: '/admin/users' },
   { label: 'Venues', icon: BarChart3, hint: 'Soon' },
   { label: 'Bookings', icon: CalendarDays, hint: 'Soon' },
 ]
