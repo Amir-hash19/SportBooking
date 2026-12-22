@@ -6,6 +6,7 @@ import { RequireAuth } from './components/auth/RequireAuth'
 import { AuthProvider } from './lib/auth/AuthProvider'
 import { AdminApplicationDetailPage } from './pages/admin/AdminApplicationDetailPage'
 import { AdminApplicationsPage } from './pages/admin/AdminApplicationsPage'
+import { AdminDashboardPage } from './pages/admin/AdminDashboardPage'
 import { BookingDetailPage } from './pages/BookingDetailPage'
 import { DashboardPage } from './pages/DashboardPage'
 import { LandingPage } from './pages/LandingPage'
@@ -53,7 +54,7 @@ function App() {
               </AdminRoute>
             }
           >
-            <Route index element={<Navigate to="applications" replace />} />
+            <Route index element={<AdminDashboardPage />} />
             <Route path="applications" element={<AdminApplicationsPage />} />
             <Route
               path="applications/:id"
@@ -61,7 +62,7 @@ function App() {
             />
             <Route
               path="*"
-              element={<Navigate to="/admin/applications" replace />}
+              element={<Navigate to="/admin" replace />}
             />
           </Route>
           <Route path="*" element={<Navigate to="/" replace />} />

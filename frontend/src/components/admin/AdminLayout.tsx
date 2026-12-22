@@ -20,12 +20,13 @@ type AdminNavItem = {
   label: string
   icon: LucideIcon
   to?: string
+  end?: boolean
   hint?: string
 }
 
 const adminNavItems: AdminNavItem[] = [
+  { label: 'Overview', icon: LayoutGrid, to: '/admin', end: true },
   { label: 'Applications', icon: ClipboardCheck, to: '/admin/applications' },
-  { label: 'Overview', icon: LayoutGrid, hint: 'Soon' },
   { label: 'Users', icon: Users, hint: 'Soon' },
   { label: 'Venues', icon: BarChart3, hint: 'Soon' },
   { label: 'Bookings', icon: CalendarDays, hint: 'Soon' },
@@ -90,7 +91,7 @@ export function AdminLayout() {
         }`}
       >
         <div className="flex h-20 items-center justify-between border-b border-cream/10 px-6">
-          <Logo tone="light" href="/admin/applications" />
+          <Logo tone="light" href="/admin" />
           <button
             type="button"
             className="grid size-9 place-items-center rounded-full text-cream/70 transition-colors hover:bg-cream/10 hover:text-cream lg:hidden"
@@ -111,6 +112,7 @@ export function AdminLayout() {
                 <NavLink
                   key={item.label}
                   to={item.to}
+                  end={item.end}
                   onClick={() => setIsOpen(false)}
                   className={({ isActive }) =>
                     `flex items-center gap-3 rounded-xl px-3 py-3 text-sm font-semibold transition-colors ${
