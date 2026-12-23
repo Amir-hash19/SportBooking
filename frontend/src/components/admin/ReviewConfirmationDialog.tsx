@@ -1,8 +1,9 @@
-import { useEffect, useState } from 'react'
+import { useState } from 'react'
 
 import type { ReviewDecision } from '../../lib/api/adminApplications'
 import { FormAlert } from '../auth/FormAlert'
 import { Button } from '../ui/Button'
+import { useEscapeKey } from '../../hooks/useEscapeKey'
 
 type ReviewConfirmationDialogProps = {
   decision: ReviewDecision
@@ -25,13 +26,7 @@ export function ReviewConfirmationDialog({
 }: ReviewConfirmationDialogProps) {
   const [note, setNote] = useState('')
 
-  useEffect(() => {
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape' && !isSubmitting) onCancel()
-    }
-    document.addEventListener('keydown', onKeyDown)
-    return () => document.removeEventListener('keydown', onKeyDown)
-  }, [isSubmitting, onCancel])
+  useEscapeKey(onCancel, isSubmitting, true)
 
   const isRejecting = decision === 'rejected'
   const hasNote = note.trim().length > 0
@@ -56,7 +51,7 @@ export function ReviewConfirmationDialog({
         aria-modal="true"
         aria-labelledby="review-dialog-title"
         aria-describedby="review-dialog-description"
-        className="relative w-full max-w-lg rounded-3xl border border-ink/10 bg-white p-6 shadow-[0_30px_100px_-40px_rgb(10_31_22/0.7)] sm:p-7"
+        className="relative max-h-[calc(100dvh-2rem)] w-full max-w-lg overflow-y-auto rounded-3xl border border-ink/10 bg-white p-6 shadow-[0_30px_100px_-40px_rgb(10_31_22/0.7)] sm:p-7"
       >
         <p className="text-xs font-semibold uppercase tracking-[0.22em] text-moss">
           Application #{applicationId}

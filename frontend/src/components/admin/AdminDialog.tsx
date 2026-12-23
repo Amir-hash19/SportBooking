@@ -1,18 +1,8 @@
-import { useEffect } from 'react'
 import { X } from 'lucide-react'
 
+import { useEscapeKey } from '../../hooks/useEscapeKey'
 import { FormAlert } from '../auth/FormAlert'
 import { Button } from '../ui/Button'
-
-function useEscapeKey(onClose: () => void, disabled = false) {
-  useEffect(() => {
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape' && !disabled) onClose()
-    }
-    document.addEventListener('keydown', onKeyDown)
-    return () => document.removeEventListener('keydown', onKeyDown)
-  }, [disabled, onClose])
-}
 
 export function AdminDetailDialog({
   title,
@@ -102,7 +92,7 @@ export function AdminConfirmDialog({
   onCancel: () => void
   onConfirm: () => void
 }) {
-  useEscapeKey(onCancel, busy)
+  useEscapeKey(onCancel, busy, true)
 
   return (
     <div className="fixed inset-0 z-[80] flex items-center justify-center p-4">
@@ -117,7 +107,7 @@ export function AdminConfirmDialog({
         role="dialog"
         aria-modal="true"
         aria-labelledby="admin-confirm-title"
-        className="relative w-full max-w-lg rounded-3xl border border-ink/10 bg-white p-6 shadow-[0_30px_100px_-40px_rgb(10_31_22/0.7)]"
+        className="relative max-h-[calc(100dvh-2rem)] w-full max-w-lg overflow-y-auto rounded-3xl border border-ink/10 bg-white p-6 shadow-[0_30px_100px_-40px_rgb(10_31_22/0.7)]"
       >
         <p className="text-xs font-semibold uppercase tracking-[0.22em] text-moss">
           Confirm status change

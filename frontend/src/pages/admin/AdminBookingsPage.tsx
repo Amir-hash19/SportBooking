@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useState } from 'react'
 import {
   Ban,
   CircleAlert,
@@ -18,6 +18,7 @@ import { FormAlert } from '../../components/auth/FormAlert'
 import { Button } from '../../components/ui/Button'
 import { useAdminDetail } from '../../hooks/useAdminDetail'
 import { useAdminList } from '../../hooks/useAdminList'
+import { useEscapeKey } from '../../hooks/useEscapeKey'
 import { usePageTitle } from '../../hooks/usePageTitle'
 import {
   getAdminBooking,
@@ -654,13 +655,7 @@ function BookingDetailDialog({
   onClose: () => void
   onAction: (booking: AdminBookingDetail, target: BookingStatus) => void
 }) {
-  useEffect(() => {
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') onClose()
-    }
-    document.addEventListener('keydown', onKeyDown)
-    return () => document.removeEventListener('keydown', onKeyDown)
-  }, [onClose])
+  useEscapeKey(onClose)
 
   const [nowMs] = useState(() => Date.now())
   const allowsExpire =

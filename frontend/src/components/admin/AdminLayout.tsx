@@ -1,10 +1,11 @@
-import { useEffect, useState } from 'react'
+import { Suspense, useEffect, useState } from 'react'
 import {
   BarChart3,
   CalendarDays,
   CircleDot,
   ClipboardCheck,
   LayoutGrid,
+  Loader2,
   LogOut,
   Menu,
   Users,
@@ -197,9 +198,23 @@ export function AdminLayout() {
         </header>
 
         <main id="admin-main" className="mx-auto w-full max-w-7xl px-5 py-8 sm:px-8 sm:py-10 lg:px-10">
-          <Outlet />
+          <Suspense fallback={<AdminPageLoading />}>
+            <Outlet />
+          </Suspense>
         </main>
       </div>
+    </div>
+  )
+}
+
+function AdminPageLoading() {
+  return (
+    <div
+      className="grid min-h-[50vh] place-items-center"
+      role="status"
+      aria-label="Loading admin page"
+    >
+      <Loader2 className="size-6 animate-spin text-moss" aria-hidden="true" />
     </div>
   )
 }

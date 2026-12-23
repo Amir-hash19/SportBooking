@@ -13,6 +13,7 @@ import {
 import { FormAlert } from '../../components/auth/FormAlert'
 import { Button, ButtonLink } from '../../components/ui/Button'
 import { useAdminUsers } from '../../hooks/useAdminUsers'
+import { useEscapeKey } from '../../hooks/useEscapeKey'
 import { usePageTitle } from '../../hooks/usePageTitle'
 import { useAuth } from '../../lib/auth/authContext'
 import { ApiError } from '../../lib/api/client'
@@ -531,13 +532,7 @@ function UserDetailDialog({
   error: string | null
   onClose: () => void
 }) {
-  useEffect(() => {
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onClose()
-    }
-    document.addEventListener('keydown', onKeyDown)
-    return () => document.removeEventListener('keydown', onKeyDown)
-  }, [onClose])
+  useEscapeKey(onClose)
 
   return (
     <div className="fixed inset-0 z-[70] flex items-center justify-center p-4">
@@ -635,13 +630,7 @@ function ConfirmActionDialog({
   onCancel: () => void
   onConfirm: () => void
 }) {
-  useEffect(() => {
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && !busy) onCancel()
-    }
-    document.addEventListener('keydown', onKeyDown)
-    return () => document.removeEventListener('keydown', onKeyDown)
-  }, [busy, onCancel])
+  useEscapeKey(onCancel, busy, true)
 
   const content = getActionContent(action)
 
@@ -658,7 +647,7 @@ function ConfirmActionDialog({
         role="dialog"
         aria-modal="true"
         aria-labelledby="user-action-title"
-        className="relative w-full max-w-lg rounded-3xl border border-ink/10 bg-white p-6 shadow-[0_30px_100px_-40px_rgb(10_31_22/0.7)]"
+        className="relative max-h-[calc(100dvh-2rem)] w-full max-w-lg overflow-y-auto rounded-3xl border border-ink/10 bg-white p-6 shadow-[0_30px_100px_-40px_rgb(10_31_22/0.7)]"
       >
         <p className="text-xs font-semibold uppercase tracking-[0.22em] text-moss">
           Confirm action
