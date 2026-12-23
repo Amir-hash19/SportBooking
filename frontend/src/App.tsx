@@ -6,8 +6,11 @@ import { RequireAuth } from './components/auth/RequireAuth'
 import { AuthProvider } from './lib/auth/AuthProvider'
 import { AdminApplicationDetailPage } from './pages/admin/AdminApplicationDetailPage'
 import { AdminApplicationsPage } from './pages/admin/AdminApplicationsPage'
+import { AdminBookingsPage } from './pages/admin/AdminBookingsPage'
 import { AdminDashboardPage } from './pages/admin/AdminDashboardPage'
+import { AdminPitchesPage } from './pages/admin/AdminPitchesPage'
 import { AdminUsersPage } from './pages/admin/AdminUsersPage'
+import { AdminVenuesPage } from './pages/admin/AdminVenuesPage'
 import { BookingDetailPage } from './pages/BookingDetailPage'
 import { DashboardPage } from './pages/DashboardPage'
 import { LandingPage } from './pages/LandingPage'
@@ -57,6 +60,9 @@ function App() {
           >
             <Route index element={<AdminDashboardPage />} />
             <Route path="users" element={<AdminUsersPage />} />
+            <Route path="venues" element={<AdminVenuesPage />} />
+            <Route path="pitches" element={<AdminPitchesPage />} />
+            <Route path="bookings" element={<AdminBookingsPage />} />
             <Route path="applications" element={<AdminApplicationsPage />} />
             <Route
               path="applications/:id"

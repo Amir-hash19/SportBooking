@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react'
 import {
   BarChart3,
   CalendarDays,
+  CircleDot,
   ClipboardCheck,
   LayoutGrid,
   LogOut,
@@ -28,8 +29,9 @@ const adminNavItems: AdminNavItem[] = [
   { label: 'Overview', icon: LayoutGrid, to: '/admin', end: true },
   { label: 'Applications', icon: ClipboardCheck, to: '/admin/applications' },
   { label: 'Users', icon: Users, to: '/admin/users' },
-  { label: 'Venues', icon: BarChart3, hint: 'Soon' },
-  { label: 'Bookings', icon: CalendarDays, hint: 'Soon' },
+  { label: 'Venues', icon: BarChart3, to: '/admin/venues' },
+  { label: 'Pitches', icon: CircleDot, to: '/admin/pitches' },
+  { label: 'Bookings', icon: CalendarDays, to: '/admin/bookings' },
 ]
 
 export function AdminLayout() {
