@@ -1,7 +1,7 @@
 import logging
 from datetime import date as date_type
 from datetime import datetime, timedelta, time
-from django.db import IntegrityError, transaction
+from django.db import transaction
 from django.shortcuts import get_object_or_404
 from django.utils import timezone
 from django_filters.rest_framework import DjangoFilterBackend
@@ -27,8 +27,16 @@ from backend.apps.venues.models import Pitch, PitchSchedule
 from .models import Booking
 
 
+from backend.apps.venues.visibility import visible_pitches
 from .serializers import BookingCreateSerializer, BookingDetailSerializer, PaymentSerializer
-from .services import cancel_booking, create_booking, get_available_slots, process_mock_payment
+from .services import (
+    BookingConflictError,
+    BookingValidationError,
+    cancel_booking,
+    create_booking,
+    get_available_slots,
+    process_mock_payment,
+)
 from .filters import AdminBookingFilter
 
 
@@ -80,9 +88,12 @@ from drf_spectacular.utils import extend_schema
 
 class PitchAvailableSlotsAPIView(APIView):
     """
-    Return available time slots for a pitch 
-    on a given date. Query params: `date` (YYYY-MM-DD),
-    `slot` (minutes, default 60).
+    Return available time slots for a publicly discoverable pitch on a given
+    date. Query params: `date` (YYYY-MM-DD), `slot` (minutes, default 60).
+
+    Dates and slot times use the project timezone (``TIME_ZONE``, UTC by
+    default). Past dates return HTTP 200 with an empty ``slots`` list; past
+    slots on the current date are omitted. Ineligible pitches return HTTP 404.
     """
     permission_classes = [IsAuthenticated]
 
@@ -109,9 +120,8 @@ class PitchAvailableSlotsAPIView(APIView):
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
-        try:
-            pitch = Pitch.objects.get(id=pitch_id, is_active=True)
-        except Pitch.DoesNotExist:
+        pitch = visible_pitches().select_related("venue").filter(id=pitch_id).first()
+        if pitch is None:
             return Response({"detail": "pitch did not find."}, status=404)
 
         slots = get_available_slots(pitch, booking_date, slot_minutes)
@@ -196,13 +206,11 @@ class BookingListCreateView(ListCreateAPIView):
                 user=request.user,
                 **serializer.validated_data,
             )
-        except ValueError as e:
+        except BookingValidationError as e:
+            return Response({"detail": str(e)}, status=status.HTTP_400_BAD_REQUEST)
+        except (BookingConflictError, ValueError) as e:
+            # ValueError is retained for any legacy service-level conflict.
             return Response({"detail": str(e)}, status=status.HTTP_409_CONFLICT)
-        except IntegrityError:
-            return Response(
-                {"detail": "You already have a pending booking."},
-                status=status.HTTP_409_CONFLICT,
-            )
 
         return Response(
             BookingDetailSerializer(booking, context={"request": request}).data,
@@ -248,15 +256,19 @@ class BookingCancelView(APIView):
 
 class BookingPayView(APIView):
     """
-    Process mock payment for a pending booking. 
-    Returns 400 if payment conditions are not met.
+    Process a deterministic mock payment for the authenticated user's booking.
+
+    The mock always succeeds; amounts are taken from the booking (never the
+    request body). Repeating a request for an already paid booking returns the
+    original Payment record. Returns 400 if payment conditions are not met.
     """
     permission_classes = [IsAuthenticated]
 
 
     @extend_schema(
             summary="user can pay the payment.",
-            description="payment proccess is a mock!"
+            description="Mock payment only (always succeeds, no real charge); "
+                        "idempotent for already paid bookings."
     )
     def post(self, request, pk):
         try:

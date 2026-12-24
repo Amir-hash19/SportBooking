@@ -1,12 +1,19 @@
-from rest_framework.test import APIClient, APITestCase
-from django.urls import reverse
-from rest_framework import status
-from django.contrib.auth import get_user_model
+from io import BytesIO
+from tempfile import TemporaryDirectory
 from unittest.mock import patch
-from backend.apps.accounts.models import ComplexManagerRequest
+
+from django.contrib.auth import get_user_model
 from django.contrib.auth.models import Group
 from django.core.cache import cache
-from .models import Venue, Pitch
+from django.core.files.uploadedfile import SimpleUploadedFile
+from django.test import override_settings
+from django.urls import reverse
+from PIL import Image as PILImage
+from rest_framework import status
+from rest_framework.test import APIClient, APITestCase
+
+from backend.apps.accounts.models import ComplexManagerRequest
+from .models import Venue, Pitch, Image
 
 
 User = get_user_model()
@@ -39,7 +46,9 @@ class ListVenuetests(APITestCase):
             manager = self.manager,
             venue_name = "test_venue",
             address = "tehran, tajrish, yekta, num1",
-            phone = "+989955555"
+            phone = "+989955555",
+            is_active = True,
+            is_verified = True,
         )
 
     def test_list_venues(self):
@@ -55,6 +64,7 @@ class ListVenuetests(APITestCase):
         response.data["count"],
         1
         )
+        self.assertNotIn("phone", response.data["results"][0])
 
 
 class AdminVenuePermissionConsistencyTests(APITestCase):
@@ -93,6 +103,8 @@ class AdminVenuePermissionConsistencyTests(APITestCase):
             address="Tehran",
             phone="09130000004",
             slug="consistency-venue",
+            is_active=True,
+            is_verified=True,
         )
         self.active_pitch = Pitch.objects.create(
             venue=self.venue,
@@ -133,19 +145,19 @@ class AdminVenuePermissionConsistencyTests(APITestCase):
         response = self.client.get(reverse("pitch-list-by-permission"))
 
         self.assertEqual(response.status_code, status.HTTP_200_OK)
-        pitch_ids = {pitch["id"] for pitch in response.data}
+        pitch_ids = {pitch["id"] for pitch in response.data["results"]}
         self.assertIn(self.active_pitch.id, pitch_ids)
         self.assertNotIn(self.inactive_pitch.id, pitch_ids)
-        self.assertNotIn("is_active", response.data[0])
+        self.assertNotIn("is_active", response.data["results"][0])
 
         self.client.force_authenticate(self.admin)
         response = self.client.get(reverse("pitch-list-by-permission"))
 
         self.assertEqual(response.status_code, status.HTTP_200_OK)
-        pitch_ids = {pitch["id"] for pitch in response.data}
+        pitch_ids = {pitch["id"] for pitch in response.data["results"]}
         self.assertIn(self.active_pitch.id, pitch_ids)
         self.assertIn(self.inactive_pitch.id, pitch_ids)
-        self.assertIn("is_active", response.data[0])
+        self.assertIn("is_active", response.data["results"][0])
 
     def test_superadmin_without_ownership_cannot_update_pitch(self):
         self.client.force_authenticate(self.admin)
@@ -662,4 +674,319 @@ class AdminVenuePitchManagementTests(APITestCase):
 
         self.pitch1.refresh_from_db()
         self.assertEqual(self.pitch1.pitch_name, "Football Pitch")
+
+
+class CustomerDiscoveryHardeningTests(APITestCase):
+    """Phase A: customer-facing venue/pitch visibility, pagination and fields."""
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        cls._media_dir = TemporaryDirectory()
+        cls._media_override = override_settings(MEDIA_ROOT=cls._media_dir.name)
+        cls._media_override.enable()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls._media_override.disable()
+        cls._media_dir.cleanup()
+        super().tearDownClass()
+
+    def make_image(self, name):
+        buffer = BytesIO()
+        PILImage.new("RGB", (2, 2), "green").save(buffer, format="JPEG")
+        return SimpleUploadedFile(name, buffer.getvalue(), content_type="image/jpeg")
+
+    def make_user(self, name, phone, **extra):
+        return User.objects.create_user(
+            name=name,
+            last_name="Tester",
+            phone_number=phone,
+            email=f"{name}@example.com",
+            password="testpassword123",
+            **extra,
+        )
+
+    def make_venue(self, manager, name, slug, phone, **extra):
+        return Venue.objects.create(
+            manager=manager,
+            venue_name=name,
+            address=f"{name} Address",
+            description=f"{name} description",
+            facilities="Parking",
+            rules="No smoking",
+            cancellation_policy="24 hours notice",
+            phone=phone,
+            slug=slug,
+            **extra,
+        )
+
+    def make_pitch(self, venue, name, **extra):
+        defaults = {
+            "sport_type": "football",
+            "surface_type": "artificial",
+            "capacity": 22,
+            "price_per_hour": 1000,
+            "weekend_price": 1500,
+        }
+        defaults.update(extra)
+        return Pitch.objects.create(venue=venue, pitch_name=name, **defaults)
+
+    def setUp(self):
+        cache.clear()
+        self.group, _ = Group.objects.get_or_create(name="SuperAdmin")
+        self.admin = self.make_user("phaseAadmin", "+989160000001")
+        self.admin.groups.add(self.group)
+        self.customer = self.make_user("phaseAcustomer", "+989160000002")
+        self.manager = self.make_user(
+            "phaseAmanager", "+989160000003", is_complex_manager=True
+        )
+        other_manager = self.make_user(
+            "phaseAmanager2", "+989160000004", is_complex_manager=True
+        )
+        third_manager = self.make_user(
+            "phaseAmanager3", "+989160000005", is_complex_manager=True
+        )
+        fourth_manager = self.make_user(
+            "phaseAmanager4", "+989160000006", is_complex_manager=True
+        )
+
+        self.visible_venue = self.make_venue(
+            self.manager, "Visible Venue", "visible-venue", "09160000001",
+            is_active=True, is_verified=True,
+        )
+        self.inactive_venue = self.make_venue(
+            other_manager, "Inactive Venue", "inactive-venue", "09160000002",
+            is_active=False, is_verified=True,
+        )
+        self.unverified_venue = self.make_venue(
+            third_manager, "Unverified Venue", "unverified-venue", "09160000003",
+            is_active=True, is_verified=False,
+        )
+        self.hidden_venue = self.make_venue(
+            fourth_manager, "Hidden Venue", "hidden-venue", "09160000004",
+            is_active=False, is_verified=False,
+        )
+
+        self.visible_pitch = self.make_pitch(self.visible_venue, "Visible Pitch")
+        Image.objects.create(
+            pitch=self.visible_pitch, image=self.make_image("visible.jpg")
+        )
+        self.inactive_pitch = self.make_pitch(
+            self.visible_venue, "Inactive Pitch", is_active=False
+        )
+        self.inactive_venue_pitch = self.make_pitch(
+            self.inactive_venue, "Inactive Venue Pitch"
+        )
+        self.unverified_venue_pitch = self.make_pitch(
+            self.unverified_venue, "Unverified Venue Pitch"
+        )
+        self.hidden_venue_pitch = self.make_pitch(
+            self.hidden_venue, "Hidden Venue Pitch"
+        )
+
+        self.venue_list_url = reverse("list-venue")
+        self.pitch_list_url = reverse("pitch-list-by-permission")
+
+    def venue_detail_url(self, venue):
+        return reverse("venue-detail", kwargs={"pk": venue.pk})
+
+    def pitch_detail_url(self, pitch):
+        return reverse("pitch-detail", kwargs={"pk": pitch.pk})
+
+    def test_customer_venue_list_only_returns_eligible_venues(self):
+        self.assertEqual(
+            self.client.get(self.venue_list_url).status_code,
+            status.HTTP_401_UNAUTHORIZED,
+        )
+
+        self.client.force_authenticate(self.customer)
+        response = self.client.get(self.venue_list_url)
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(response.data["count"], 1)
+        item = response.data["results"][0]
+        self.assertEqual(item["id"], self.visible_venue.id)
+        for field in (
+            "id", "slug", "venue_name", "description", "address",
+            "facilities", "rules", "cancellation_policy", "created_at",
+            "cover_image_url",
+        ):
+            self.assertIn(field, item)
+        self.assertTrue(item["cover_image_url"].startswith("http://testserver/media/"))
+        self.assertIn("visible", item["cover_image_url"])
+        for private_field in (
+            "phone", "manager", "manager_id", "is_active", "is_verified",
+            "updated_at",
+        ):
+            self.assertNotIn(private_field, item)
+
+    def test_customer_venue_detail_hides_ineligible_venues(self):
+        self.client.force_authenticate(self.customer)
+
+        response = self.client.get(self.venue_detail_url(self.visible_venue))
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(response.data["id"], self.visible_venue.id)
+        self.assertNotIn("phone", response.data)
+        self.assertTrue(response.data["cover_image_url"].startswith("http://testserver/media/"))
+        self.assertIn("visible", response.data["cover_image_url"])
+
+        for venue in (
+            self.inactive_venue, self.unverified_venue, self.hidden_venue
+        ):
+            with self.subTest(venue=venue.slug):
+                self.assertEqual(
+                    self.client.get(self.venue_detail_url(venue)).status_code,
+                    status.HTTP_404_NOT_FOUND,
+                )
+
+        self.client.force_authenticate(user=None)
+        self.assertEqual(
+            self.client.get(self.venue_detail_url(self.visible_venue)).status_code,
+            status.HTTP_401_UNAUTHORIZED,
+        )
+
+    def test_customer_pitch_list_excludes_inactive_pitches_and_hidden_venues(self):
+        for auth_user in (None, self.customer):
+            with self.subTest(auth_user=auth_user):
+                if auth_user:
+                    self.client.force_authenticate(auth_user)
+                else:
+                    self.client.force_authenticate(user=None)
+
+                response = self.client.get(self.pitch_list_url)
+                self.assertEqual(response.status_code, status.HTTP_200_OK)
+                self.assertEqual(response.data["count"], 1)
+                item = response.data["results"][0]
+                self.assertEqual(item["id"], self.visible_pitch.id)
+                for field in (
+                    "id", "venue_id", "pitch_name", "sport_type", "surface_type",
+                    "capacity", "price_per_hour", "weekend_price",
+                    "has_lighting", "has_changing_room", "has_parking",
+                    "has_cafeteria", "venue_name", "venue_address", "image_url",
+                ):
+                    self.assertIn(field, item)
+                self.assertTrue(item["image_url"].startswith("http://testserver/media/"))
+                self.assertIn("visible", item["image_url"])
+                self.assertEqual(item["venue_address"], "Visible Venue Address")
+                for private_field in ("is_active", "venue_phone", "manager"):
+                    self.assertNotIn(private_field, item)
+
+    def test_customer_pitch_detail_follows_visibility_rules(self):
+        hidden = (
+            self.inactive_pitch,
+            self.inactive_venue_pitch,
+            self.unverified_venue_pitch,
+            self.hidden_venue_pitch,
+        )
+        for auth_user in (None, self.customer):
+            with self.subTest(auth_user=auth_user):
+                if auth_user:
+                    self.client.force_authenticate(auth_user)
+                else:
+                    self.client.force_authenticate(user=None)
+
+                response = self.client.get(self.pitch_detail_url(self.visible_pitch))
+                self.assertEqual(response.status_code, status.HTTP_200_OK)
+                self.assertEqual(response.data["id"], self.visible_pitch.id)
+                self.assertTrue(response.data["image_url"].startswith("http://testserver/media/"))
+                self.assertIn("visible", response.data["image_url"])
+                self.assertEqual(response.data["venue_address"], "Visible Venue Address")
+                self.assertNotIn("phone", response.data)
+                self.assertNotIn("is_active", response.data)
+
+                for pitch in hidden:
+                    with self.subTest(pitch=pitch.pitch_name):
+                        self.assertEqual(
+                            self.client.get(self.pitch_detail_url(pitch)).status_code,
+                            status.HTTP_404_NOT_FOUND,
+                        )
+
+    def test_pitch_list_pagination_filters_and_search(self):
+        tennis = self.make_pitch(
+            self.visible_venue, "Tennis Court",
+            sport_type="tennis", price_per_hour=2000, weekend_price=None,
+        )
+        futsal = self.make_pitch(
+            self.visible_venue, "Futsal Court",
+            sport_type="futsal", price_per_hour=800,
+        )
+
+        response = self.client.get(self.pitch_list_url, {"page_size": 2})
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(response.data["count"], 3)
+        self.assertEqual(len(response.data["results"]), 2)
+        self.assertIsNotNone(response.data["next"])
+        self.assertIsNone(response.data["previous"])
+
+        page2 = self.client.get(self.pitch_list_url, {"page_size": 2, "page": 2})
+        self.assertEqual(len(page2.data["results"]), 1)
+        self.assertIsNone(page2.data["next"])
+        self.assertIsNotNone(page2.data["previous"])
+        ids = {item["id"] for item in response.data["results"]}
+        ids |= {item["id"] for item in page2.data["results"]}
+        self.assertEqual(
+            ids, {self.visible_pitch.id, tennis.id, futsal.id}
+        )
+
+        filtered = self.client.get(
+            self.pitch_list_url,
+            {"sport_type": "tennis", "min_price": 1500, "max_price": 2500},
+        )
+        self.assertEqual(
+            {item["id"] for item in filtered.data["results"]}, {tennis.id}
+        )
+
+        searched = self.client.get(self.pitch_list_url, {"search": "Visible Venue"})
+        self.assertEqual(searched.data["count"], 3)
+
+        ordered = self.client.get(self.pitch_list_url, {"ordering": "-price_per_hour"})
+        prices = [int(item["price_per_hour"]) for item in ordered.data["results"]]
+        self.assertEqual(prices, sorted(prices, reverse=True))
+
+        oversized = self.client.get(self.pitch_list_url, {"page_size": 100})
+        self.assertLessEqual(len(oversized.data["results"]), 40)
+
+    def test_customer_filters_cannot_reveal_hidden_venues(self):
+        self.client.force_authenticate(self.customer)
+
+        for hidden_venue in (
+            self.inactive_venue, self.unverified_venue, self.hidden_venue
+        ):
+            with self.subTest(venue=hidden_venue.slug):
+                response = self.client.get(
+                    self.pitch_list_url, {"venue": hidden_venue.id}
+                )
+                self.assertEqual(response.status_code, status.HTTP_200_OK)
+                self.assertEqual(response.data["count"], 0)
+
+        response = self.client.get(self.pitch_list_url, {"search": "Inactive"})
+        self.assertEqual(response.data["count"], 0)
+
+    def test_admin_and_manager_access_remains_functional(self):
+        self.client.force_authenticate(self.admin)
+        admin_venues = self.client.get(reverse("admin-venue-list"))
+        self.assertEqual(admin_venues.status_code, status.HTTP_200_OK)
+        self.assertEqual(admin_venues.data["count"], 4)
+        admin_by_id = {item["id"]: item for item in admin_venues.data["results"]}
+        self.assertEqual(
+            admin_by_id[self.visible_venue.id]["phone"], self.visible_venue.phone
+        )
+
+        admin_pitches = self.client.get(reverse("admin-pitch-list"))
+        self.assertEqual(admin_pitches.status_code, status.HTTP_200_OK)
+        self.assertEqual(admin_pitches.data["count"], 5)
+
+        all_roles_pitches = self.client.get(self.pitch_list_url)
+        self.assertEqual(all_roles_pitches.data["count"], 5)
+        self.assertIn("is_active", all_roles_pitches.data["results"][0])
+
+        self.client.force_authenticate(self.manager)
+        owner_url = reverse("pitch-detail-delete", kwargs={"pk": self.visible_pitch.id})
+        self.assertEqual(self.client.get(owner_url).status_code, status.HTTP_200_OK)
+        updated = self.client.patch(
+            owner_url, {"pitch_name": "Renamed By Manager"}, format="json"
+        )
+        self.assertEqual(updated.status_code, status.HTTP_200_OK)
+        self.visible_pitch.refresh_from_db()
+        self.assertEqual(self.visible_pitch.pitch_name, "Renamed By Manager")
 

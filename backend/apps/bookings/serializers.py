@@ -3,13 +3,21 @@ from datetime import datetime
 from django.core.files.storage import default_storage
 from django.utils import timezone
 from rest_framework import serializers
+
+from backend.apps.venues.visibility import visible_pitches
 from .models import Booking, Payment
 
 
 
 
 class BookingCreateSerializer(serializers.ModelSerializer):
-    """Serializer for creating a booking. Validates that start_time is before end_time."""
+    """Validate booking input against publicly discoverable pitches."""
+
+    pitch = serializers.PrimaryKeyRelatedField(
+        queryset=visible_pitches(),
+        error_messages={"does_not_exist": "This pitch is not available for booking."},
+    )
+
     class Meta:
         model = Booking
         fields = ["pitch", "booking_date", "start_time", "end_time"]
@@ -17,10 +25,6 @@ class BookingCreateSerializer(serializers.ModelSerializer):
     def validate(self, attrs):
         if attrs["start_time"] >= attrs["end_time"]:
             raise serializers.ValidationError("stat time must be less than end time.")
-        if not attrs["pitch"].is_active:
-            raise serializers.ValidationError(
-                {"pitch": "This pitch is not available for booking."}
-            )
         if attrs["booking_date"] < timezone.localdate():
             raise serializers.ValidationError(
                 {"booking_date": "Booking date cannot be in the past."}

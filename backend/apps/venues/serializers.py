@@ -62,22 +62,56 @@ class CreateVenueSerializer(serializers.ModelSerializer):
             
 
 
-class ListVenueSerializer(serializers.ModelSerializer):
+def _first_pitch_image_url(pitch, request):
+    """Return the earliest uploaded image URL for a pitch, or None."""
+    image = next(iter(pitch.images.all()[:1]), None)
+    if not image or not image.image:
+        return None
+    url = image.image.url
+    return request.build_absolute_uri(url) if request else url
+
+
+class CustomerVenueSerializer(serializers.ModelSerializer):
+    """Public venue representation without contact or internal status fields."""
+
+    cover_image_url = serializers.SerializerMethodField()
+
+    class Meta:
+        model = Venue
+        fields = [
+            "id",
+            "slug",
+            "venue_name",
+            "description",
+            "address",
+            "facilities",
+            "rules",
+            "cancellation_policy",
+            "created_at",
+            "cover_image_url",
+        ]
+
+    def get_cover_image_url(self, instance):
+        request = self.context.get("request")
+        for pitch in instance.pitches.all():
+            if not pitch.is_active:
+                continue
+            url = _first_pitch_image_url(pitch, request)
+            if url:
+                return url
+        return None
+
+
+class ListVenueSerializer(CustomerVenueSerializer):
     """
         Serializer for displaying venue details.
         Includes additional administrative fields when the requesting
         user is a superuser.
     """
-    class Meta:
-        model = Venue
-        fields = ["id", "slug", "venue_name", "description", "address"
-        ,"phone","facilities","rules","cancellation_policy"
-        ,"created_at"
-        ]
 
     def to_representation(self, instance):
-        request = self.context.get("request")
         data = super().to_representation(instance)
+        request = self.context.get("request")
 
         if request and is_super_admin(request.user):
             data["is_active"] = instance.is_active
@@ -200,20 +234,26 @@ class PitchSerializer(serializers.ModelSerializer):
 
 class PitchRetrieveSerializer(serializers.ModelSerializer):
     """
-        Serializer for retrieving detailed Pitch information.
-        Includes computed venue name along with full pitch attributes
-        for read-only detailed views.
+        Customer-facing serializer for retrieving detailed Pitch information.
+        Includes safe venue details and pitch images without contact or
+        internal status fields.
     """
     venue_name = serializers.CharField(source='venue.venue_name', read_only=True)
     venue_id = serializers.IntegerField(read_only=True)
+    venue_address = serializers.CharField(source='venue.address', read_only=True)
+    image_url = serializers.SerializerMethodField()
     schedules = PitchScheduleSerializer(many=True, read_only=True)
     class Meta:
         model  = Pitch
         fields = [
         'id', 'pitch_name', 'sport_type', 'price_per_hour', "weekend_price",
         "surface_type","capacity","has_lighting","has_changing_room",
-        "has_parking","has_cafeteria","schedules","updated_at","venue_id","venue_name"
+        "has_parking","has_cafeteria","image_url","schedules","updated_at",
+        "venue_id","venue_name","venue_address",
         ]
+
+    def get_image_url(self, obj):
+        return _first_pitch_image_url(obj, self.context.get("request"))
 
 
 
@@ -243,6 +283,19 @@ class PitchListSerializer(serializers.ModelSerializer):
             'has_cafeteria',
             'venue_name',
         ]
+
+
+class CustomerPitchListSerializer(PitchListSerializer):
+    """Customer-facing pitch list representation with safe venue/image fields."""
+
+    venue_address = serializers.CharField(source='venue.address', read_only=True)
+    image_url = serializers.SerializerMethodField()
+
+    class Meta(PitchListSerializer.Meta):
+        fields = PitchListSerializer.Meta.fields + ['venue_address', 'image_url']
+
+    def get_image_url(self, obj):
+        return _first_pitch_image_url(obj, self.context.get("request"))
 
 
 

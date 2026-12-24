@@ -43,6 +43,7 @@ from .serializers import PitchSerializer, PitchScheduleSerializer
 
 from .utils import merge_time_ranges
 from .filters import Pitchfilter, VenueFilter, AdminPitchFilter
+from .visibility import CUSTOMER_VENUE_VISIBILITY, CUSTOMER_PITCH_VISIBILITY
 
 from drf_spectacular.utils import (
     extend_schema,
@@ -95,11 +96,16 @@ class CreateVenueView(VenueCreateMixin, CreateAPIView):
 
 class ListVenueView(ListAPIView):
     """
-        API endpoint for listing venues with filtering and pagination.
+        API endpoint for listing publicly discoverable venues.
     """
     permission_classes = [IsAuthenticated]
     # throttle_classes = [VenueListThrottle]
-    queryset = Venue.objects.select_related("manager").order_by("-created_at")
+    queryset = (
+        Venue.objects.filter(**CUSTOMER_VENUE_VISIBILITY)
+        .select_related("manager")
+        .prefetch_related("pitches__images")
+        .order_by("-created_at")
+    )
     serializer_class = serializers.ListVenueSerializer
     pagination_class = VenuePagination
     filter_backends = [
@@ -111,11 +117,15 @@ class ListVenueView(ListAPIView):
 
 class VenueDetailView(RetrieveAPIView):
     """
-        API endpoint for retrieving a single venue by id.
+        API endpoint for retrieving a single publicly discoverable venue by id.
         Matches the venue list visibility and role-aware fields.
     """
     permission_classes = [IsAuthenticated]
-    queryset = Venue.objects.select_related("manager")
+    queryset = (
+        Venue.objects.filter(**CUSTOMER_VENUE_VISIBILITY)
+        .select_related("manager")
+        .prefetch_related("pitches__images")
+    )
     serializer_class = serializers.ListVenueSerializer
 
 
@@ -152,11 +162,15 @@ class PitchCreateView(APIView):
 
 class RetrievePitchView(RetrieveAPIView):
     """
-        API endpoint for retrieving a single active Pitch.
+        API endpoint for retrieving a single publicly discoverable Pitch.
         Exposes detailed pitch information including related venue data.
     """
     permission_classes = [AllowAny]
-    queryset = Pitch.objects.select_related("venue").filter(is_active=True)
+    queryset = (
+        Pitch.objects.select_related("venue")
+        .prefetch_related("images")
+        .filter(**CUSTOMER_PITCH_VISIBILITY)
+    )
     serializer_class = serializers.PitchRetrieveSerializer
 
 
@@ -168,11 +182,13 @@ class PitchListView(ListAPIView):
     """
         API endpoint for listing pitches with filtering and role-based output.
         Returns different serializer representations for super admins and
-        regular users, and restricts inactive pitches for non-admin users.
+        customers, and restricts customers to publicly discoverable pitches.
     """
     permission_classes = [AllowAny]
-    filter_backends = [DjangoFilterBackend, OrderingFilter]
+    pagination_class = VenuePagination
+    filter_backends = [DjangoFilterBackend, filters.SearchFilter, OrderingFilter]
     filterset_class = Pitchfilter
+    search_fields = ["pitch_name", "venue__venue_name"]
     ordering_fields = ['price_per_hour', 'created_at']
     ordering = ['created_at']
 
@@ -187,16 +203,16 @@ class PitchListView(ListAPIView):
     def get_serializer_class(self):
         if self._is_super_admin():
             return serializers.PitchAdminListSerializer
-        return serializers.PitchListSerializer
+        return serializers.CustomerPitchListSerializer
 
     def get_queryset(self):
         """
             Return queryset filtered by user permissions.
         """
-        qs = Pitch.objects.select_related('venue')
+        qs = Pitch.objects.select_related('venue').prefetch_related('images')
         if not self._is_super_admin():
-            qs = qs.filter(is_active=True)
-        return qs    
+            qs = qs.filter(**CUSTOMER_PITCH_VISIBILITY)
+        return qs
 
 
 
