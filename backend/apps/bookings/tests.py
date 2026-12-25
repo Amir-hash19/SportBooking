@@ -1754,23 +1754,30 @@ class PaymentIdempotencyTests(APITestCase):
 
     def test_expected_integrity_conflict_on_payment_create_is_handled(self):
         booking = self.make_payment_booking(self.user)
-        completed = []
-        original_create = Payment.objects.create
+        completed = Payment.objects.create(
+            booking=booking,
+            amount=1500,
+            status="success",
+            transaction_id="completed-tx",
+        )
+        real_filter = Payment.objects.filter
+        calls = []
 
-        def create_then_conflict(**kwargs):
-            payment = original_create(**kwargs)
-            completed.append(payment)
-            raise IntegrityError("UNIQUE constraint failed: payments.booking_id")
+        def stale_first_lookup(*args, **kwargs):
+            # Simulate a stale read that misses the committed Payment; the real
+            # OneToOne DB constraint then raises IntegrityError on create.
+            calls.append((args, kwargs))
+            return Payment.objects.none() if len(calls) == 1 else real_filter(*args, **kwargs)
 
         with patch("django.utils.timezone.now", return_value=self.NOW), patch(
-            "backend.apps.bookings.services.Payment.objects.create",
-            side_effect=create_then_conflict,
+            "backend.apps.bookings.services.Payment.objects.filter",
+            side_effect=stale_first_lookup,
         ):
             response = self.pay(booking, self.user)
 
         self.assertEqual(response.status_code, status.HTTP_200_OK)
-        self.assertEqual(response.data["transaction_id"], completed[0].transaction_id)
-        self.assertEqual(Payment.objects.count(), 1)
+        self.assertEqual(response.data["transaction_id"], completed.transaction_id)
+        self.assertEqual(Payment.objects.filter(booking=booking).count(), 1)
         booking.refresh_from_db()
         self.assertEqual(booking.status, "confirmed")
 

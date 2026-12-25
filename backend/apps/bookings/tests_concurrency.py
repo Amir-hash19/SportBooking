@@ -21,7 +21,8 @@ from rest_framework import status
 from rest_framework.test import APIClient
 
 from backend.apps.accounts.models import UserAccount
-from backend.apps.bookings.models import Booking
+from backend.apps.bookings.models import Booking, Payment
+from backend.apps.notifications.models import Notification
 from backend.apps.bookings.services import (
     BookingConflictError,
     _blocking_bookings,
@@ -437,3 +438,235 @@ class BookingConcurrencyTests(TransactionTestCase):
                 _blocking_bookings(self.NOW)
             ).exists()
         )
+
+
+@skipUnless(
+    POSTGRES_ONLY,
+    "PostgreSQL is required for real concurrency locking proof.",
+)
+class PaymentConcurrencyTests(TransactionTestCase):
+    """Concurrent mock payment processing against PostgreSQL."""
+
+    NOW = datetime(2030, 6, 10, 10, 30, tzinfo=dt_timezone.utc)
+
+    def make_user(self, name, phone):
+        return UserAccount.objects.create_user(
+            name=name,
+            last_name="Tester",
+            phone_number=phone,
+            password="testpassword123",
+        )
+
+    def make_venue(self, manager, name, slug, phone):
+        return Venue.objects.create(
+            manager=manager,
+            venue_name=name,
+            address=f"{name} Address",
+            phone=phone,
+            slug=slug,
+            is_active=True,
+            is_verified=True,
+        )
+
+    def make_pitch(self, venue, name):
+        return Pitch.objects.create(
+            venue=venue,
+            pitch_name=name,
+            sport_type="football",
+            surface_type="artificial",
+            price_per_hour=1500,
+        )
+
+    def add_schedule(self, pitch, day):
+        PitchSchedule.objects.create(
+            pitch=pitch,
+            day_of_week=day,
+            start_time=dt_time(8, 0),
+            end_time=dt_time(14, 0),
+        )
+
+    def setUp(self):
+        cache.clear()
+        self.manager = self.make_user("pgPayManager", "+989190000010")
+        self.user = self.make_user("pgPayUser", "+989190000011")
+        self.venue = self.make_venue(
+            self.manager, "Payment Concurrency Venue",
+            "payment-concurrency-venue", "09190000010",
+        )
+        self.pitch = self.make_pitch(self.venue, "Payment Concurrency Pitch")
+        self.add_schedule(self.pitch, "tuesday")
+        self.booking_date = django_timezone.localdate(self.NOW) + timedelta(days=1)
+
+    def tearDown(self):
+        connections.close_all()
+        super().tearDown()
+
+    def make_pending_booking(self, user=None):
+        return Booking.objects.create(
+            user=user or self.user,
+            pitch=self.pitch,
+            booking_date=self.booking_date,
+            start_time=dt_time(10, 0),
+            end_time=dt_time(11, 0),
+            status="pending",
+            total_price=1500,
+            expires_at=self.NOW + timedelta(minutes=10),
+        )
+
+    def api_post(self, url, user=None):
+        client = APIClient()
+        client.force_authenticate(user=user or self.user)
+        return client.post(url, {}, format="json")
+
+    def run_concurrently(self, jobs, timeout=60):
+        barrier = threading.Barrier(len(jobs), timeout=15)
+        results = [None] * len(jobs)
+        failures = []
+
+        def worker(index, job):
+            try:
+                barrier.wait()
+                results[index] = job()
+            except Exception as exc:  # noqa: BLE001
+                results[index] = exc
+                failures.append(exc)
+            finally:
+                connections.close_all()
+
+        threads = [
+            threading.Thread(target=worker, args=(i, job), name=f"pg-pay-{i}")
+            for i, job in enumerate(jobs)
+        ]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=timeout)
+        self.assertFalse(
+            any(thread.is_alive() for thread in threads),
+            "A concurrent worker did not finish before the timeout.",
+        )
+        self.assertEqual(failures, [], f"Unexpected worker exceptions: {failures}")
+        return results
+
+    def assert_postgres_lock_wait(self, timeout=15):
+        deadline = time.monotonic() + timeout
+        with connections["default"].cursor() as cursor:
+            while time.monotonic() < deadline:
+                cursor.execute(
+                    "SELECT wait_event_type FROM pg_stat_activity "
+                    "WHERE datname = current_database() "
+                    "AND pid <> pg_backend_pid() AND wait_event_type = 'Lock'"
+                )
+                if cursor.fetchone():
+                    return True
+                time.sleep(0.01)
+        return False
+
+    def test_simultaneous_payment_requests_are_idempotent(self):
+        booking = self.make_pending_booking()
+        url = f"/api/v1/bookings/{booking.pk}/pay/"
+        with patch("django.utils.timezone.now", return_value=self.NOW):
+            results = self.run_concurrently([
+                lambda: self.api_post(url),
+                lambda: self.api_post(url),
+            ])
+
+        self.assertEqual([r.status_code for r in results], [200, 200])
+        self.assertEqual(results[0].data, results[1].data)
+        self.assertEqual(results[0].data["status"], "success")
+        self.assertEqual(results[0].data["amount"], "1500")
+        self.assertEqual(Payment.objects.filter(booking=booking).count(), 1)
+        booking.refresh_from_db()
+        self.assertEqual(booking.status, "confirmed")
+        self.assertEqual(
+            Notification.objects.filter(
+                user=self.user,
+                notification_type=Notification.NotificationType.BOOKING_CONFIRMED,
+            ).count(),
+            1,
+        )
+
+    def test_booking_lock_serializes_competing_payment_transactions(self):
+        booking = self.make_pending_booking()
+        url = f"/api/v1/bookings/{booking.pk}/pay/"
+        holder_in_lock = threading.Event()
+        release_holder = threading.Event()
+        gate_done = threading.Event()
+        outcomes = {}
+
+        def gated_now(*args, **kwargs):
+            if (
+                threading.current_thread().name == "pg-pay-holder"
+                and not gate_done.is_set()
+            ):
+                gate_done.set()
+                holder_in_lock.set()
+                if not release_holder.wait(timeout=20):
+                    raise AssertionError("Holder was not released in time")
+            return self.NOW
+
+        with patch("django.utils.timezone.now", side_effect=gated_now):
+            def hold():
+                try:
+                    outcomes["holder"] = self.api_post(url)
+                except Exception as exc:  # noqa: BLE001
+                    outcomes["holder"] = exc
+                finally:
+                    connections.close_all()
+
+            def contend():
+                try:
+                    outcomes["contender"] = self.api_post(url)
+                except Exception as exc:  # noqa: BLE001
+                    outcomes["contender"] = exc
+                finally:
+                    connections.close_all()
+
+            holder = threading.Thread(target=hold, name="pg-pay-holder")
+            contender = threading.Thread(target=contend, name="pg-pay-contender")
+            holder.start()
+            self.assertTrue(holder_in_lock.wait(timeout=15))
+            contender.start()
+            self.assertTrue(
+                self.assert_postgres_lock_wait(),
+                "Contender was never blocked on a PostgreSQL lock.",
+            )
+            release_holder.set()
+            holder.join(timeout=30)
+            contender.join(timeout=30)
+            self.assertFalse(holder.is_alive())
+            self.assertFalse(contender.is_alive())
+
+        for key in ("holder", "contender"):
+            self.assertNotIsInstance(outcomes.get(key), Exception, outcomes)
+        self.assertEqual(outcomes["holder"].status_code, 200)
+        self.assertEqual(outcomes["contender"].status_code, 200)
+        self.assertEqual(outcomes["holder"].data, outcomes["contender"].data)
+        self.assertEqual(Payment.objects.filter(booking=booking).count(), 1)
+        booking.refresh_from_db()
+        self.assertEqual(booking.status, "confirmed")
+
+    def test_concurrent_payment_and_cancellation_leave_consistent_state(self):
+        booking = self.make_pending_booking()
+        pay_url = f"/api/v1/bookings/{booking.pk}/pay/"
+        cancel_url = f"/api/v1/bookings/{booking.pk}/cancel/"
+
+        with patch("django.utils.timezone.now", return_value=self.NOW):
+            results = self.run_concurrently([
+                lambda: self.api_post(pay_url),
+                lambda: self.api_post(cancel_url),
+            ])
+
+        pay_response, cancel_response = results
+        booking.refresh_from_db()
+        payment = Payment.objects.filter(booking=booking).first()
+        if pay_response.status_code == 200:
+            self.assertEqual(cancel_response.status_code, 409)
+            self.assertEqual(booking.status, "confirmed")
+            self.assertIsNotNone(payment)
+            self.assertEqual(payment.status, "success")
+        else:
+            self.assertEqual(pay_response.status_code, 400)
+            self.assertEqual(cancel_response.status_code, 200)
+            self.assertEqual(booking.status, "cancelled")
+            self.assertIsNone(payment)
