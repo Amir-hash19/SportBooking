@@ -28,6 +28,7 @@ from backend.apps.bookings.services import (
     _blocking_bookings,
     _validate_booking_request,
     create_booking,
+    expire_pending_bookings,
 )
 from backend.apps.venues.models import Pitch, PitchSchedule, Venue
 
@@ -670,3 +671,351 @@ class PaymentConcurrencyTests(TransactionTestCase):
             self.assertEqual(cancel_response.status_code, 200)
             self.assertEqual(booking.status, "cancelled")
             self.assertIsNone(payment)
+
+
+@skipUnless(
+    POSTGRES_ONLY,
+    "PostgreSQL is required for real concurrency locking proof.",
+)
+class BookingExpirationConcurrencyTests(TransactionTestCase):
+    """Concurrent expired-booking cleanup vs payment/cancellation/cleanup."""
+
+    NOW = datetime(2030, 6, 10, 10, 30, tzinfo=dt_timezone.utc)
+
+    def make_user(self, name, phone):
+        return UserAccount.objects.create_user(
+            name=name,
+            last_name="Tester",
+            phone_number=phone,
+            password="testpassword123",
+        )
+
+    def make_venue(self, manager, name, slug, phone):
+        return Venue.objects.create(
+            manager=manager,
+            venue_name=name,
+            address=f"{name} Address",
+            phone=phone,
+            slug=slug,
+            is_active=True,
+            is_verified=True,
+        )
+
+    def make_pitch(self, venue, name):
+        return Pitch.objects.create(
+            venue=venue,
+            pitch_name=name,
+            sport_type="football",
+            surface_type="artificial",
+            price_per_hour=1500,
+        )
+
+    def add_schedule(self, pitch, day):
+        PitchSchedule.objects.create(
+            pitch=pitch,
+            day_of_week=day,
+            start_time=dt_time(8, 0),
+            end_time=dt_time(14, 0),
+        )
+
+    def setUp(self):
+        cache.clear()
+        self.manager = self.make_user("pgExpManager", "+989190000030")
+        self.user = self.make_user("pgExpUser", "+989190000031")
+        self.venue = self.make_venue(
+            self.manager, "Expiration Venue", "expiration-venue", "09190000030"
+        )
+        self.pitch = self.make_pitch(self.venue, "Expiration Pitch")
+        self.add_schedule(self.pitch, "tuesday")
+        self.booking_date = django_timezone.localdate(self.NOW) + timedelta(days=1)
+
+    def tearDown(self):
+        connections.close_all()
+        super().tearDown()
+
+    def make_pending_booking(self, user=None, expires_at=None, start="10:00", end="11:00"):
+        return Booking.objects.create(
+            user=user or self.user,
+            pitch=self.pitch,
+            booking_date=self.booking_date,
+            start_time=dt_time.fromisoformat(start),
+            end_time=dt_time.fromisoformat(end),
+            status="pending",
+            total_price=1500,
+            expires_at=self.NOW - timedelta(minutes=1) if expires_at is None else expires_at,
+        )
+
+    def api_post(self, url, user=None):
+        client = APIClient()
+        client.force_authenticate(user=user or self.user)
+        return client.post(url, {}, format="json")
+
+    def run_concurrently(self, jobs, label="pg-exp", timeout=60):
+        barrier = threading.Barrier(len(jobs), timeout=15)
+        results = [None] * len(jobs)
+        failures = []
+
+        def worker(index, job):
+            try:
+                barrier.wait()
+                results[index] = job()
+            except Exception as exc:  # noqa: BLE001
+                results[index] = exc
+                failures.append(exc)
+            finally:
+                connections.close_all()
+
+        threads = [
+            threading.Thread(target=worker, args=(i, job), name=f"{label}-{i}")
+            for i, job in enumerate(jobs)
+        ]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=timeout)
+        self.assertFalse(
+            any(thread.is_alive() for thread in threads),
+            "A concurrent worker did not finish before the timeout.",
+        )
+        self.assertEqual(failures, [], f"Unexpected worker exceptions: {failures}")
+        return results
+
+    def assert_postgres_lock_wait(self, timeout=15):
+        deadline = time.monotonic() + timeout
+        with connections["default"].cursor() as cursor:
+            while time.monotonic() < deadline:
+                cursor.execute(
+                    "SELECT wait_event_type FROM pg_stat_activity "
+                    "WHERE datname = current_database() "
+                    "AND pid <> pg_backend_pid() AND wait_event_type = 'Lock'"
+                )
+                if cursor.fetchone():
+                    return True
+                time.sleep(0.01)
+        return False
+
+    def test_cleanup_holding_booking_lock_blocks_and_prevents_payment(self):
+        booking = self.make_pending_booking()
+        pay_url = f"/api/v1/bookings/{booking.pk}/pay/"
+        holder_in_lock = threading.Event()
+        release_holder = threading.Event()
+        outcomes = {}
+
+        real_save = Booking.save
+
+        def gated_save(self, *args, **kwargs):
+            if self.pk == booking.pk and self.status == "expired":
+                holder_in_lock.set()
+                if not release_holder.wait(timeout=20):
+                    raise AssertionError("Cleanup holder was not released in time")
+            return real_save(self, *args, **kwargs)
+
+        with patch.object(Booking, "save", autospec=True, side_effect=gated_save), patch(
+            "django.utils.timezone.now", return_value=self.NOW
+        ):
+            def hold_cleanup():
+                try:
+                    outcomes["cleanup"] = expire_pending_bookings(now=self.NOW)
+                except Exception as exc:  # noqa: BLE001
+                    outcomes["cleanup"] = exc
+                finally:
+                    connections.close_all()
+
+            def contend_payment():
+                try:
+                    outcomes["payment"] = self.api_post(pay_url)
+                except Exception as exc:  # noqa: BLE001
+                    outcomes["payment"] = exc
+                finally:
+                    connections.close_all()
+
+            holder = threading.Thread(target=hold_cleanup, name="pg-exp-holder")
+            contender = threading.Thread(target=contend_payment, name="pg-exp-pay")
+            holder.start()
+            self.assertTrue(holder_in_lock.wait(timeout=15))
+            contender.start()
+            self.assertTrue(
+                self.assert_postgres_lock_wait(),
+                "Payment was never blocked on the cleanup booking lock.",
+            )
+            release_holder.set()
+            holder.join(timeout=30)
+            contender.join(timeout=30)
+            self.assertFalse(holder.is_alive())
+            self.assertFalse(contender.is_alive())
+
+        self.assertNotIsInstance(outcomes.get("cleanup"), Exception, outcomes)
+        self.assertNotIsInstance(outcomes.get("payment"), Exception, outcomes)
+        self.assertEqual(
+            outcomes["cleanup"],
+            {"found": 1, "expired": 1, "skipped": 0, "failed": 0},
+        )
+        self.assertEqual(outcomes["payment"].status_code, 400)
+        booking.refresh_from_db()
+        self.assertEqual(booking.status, "expired")
+        self.assertFalse(Payment.objects.filter(booking=booking).exists())
+        self.assertFalse(Notification.objects.exists())
+
+    def test_confirmed_payment_is_not_expired_by_concurrent_cleanup(self):
+        # expires_at == NOW: cleanup at NOW considers it eligible, while a
+        # payment evaluated just before NOW still sees a valid pending booking.
+        booking = self.make_pending_booking(expires_at=self.NOW)
+        pay_url = f"/api/v1/bookings/{booking.pk}/pay/"
+        holder_in_lock = threading.Event()
+        release_holder = threading.Event()
+        outcomes = {}
+        real_save = Booking.save
+
+        def gated_save(self, *args, **kwargs):
+            if self.pk == booking.pk and self.status == "confirmed":
+                holder_in_lock.set()
+                if not release_holder.wait(timeout=20):
+                    raise AssertionError("Payment holder was not released in time")
+            return real_save(self, *args, **kwargs)
+
+        with patch.object(Booking, "save", autospec=True, side_effect=gated_save), patch(
+            "django.utils.timezone.now", return_value=self.NOW - timedelta(seconds=1)
+        ):
+            def hold_payment():
+                try:
+                    outcomes["payment"] = self.api_post(pay_url)
+                except Exception as exc:  # noqa: BLE001
+                    outcomes["payment"] = exc
+                finally:
+                    connections.close_all()
+
+            contender_done = threading.Event()
+
+            def contend_cleanup():
+                try:
+                    outcomes["cleanup"] = expire_pending_bookings(now=self.NOW)
+                except Exception as exc:  # noqa: BLE001
+                    outcomes["cleanup"] = exc
+                finally:
+                    contender_done.set()
+                    connections.close_all()
+
+            holder = threading.Thread(target=hold_payment, name="pg-exp-pay-holder")
+            contender = threading.Thread(
+                target=contend_cleanup, name="pg-exp-cleanup"
+            )
+            holder.start()
+            self.assertTrue(holder_in_lock.wait(timeout=15))
+            contender.start()
+            self.assertTrue(contender_done.wait(timeout=20))
+            release_holder.set()
+            holder.join(timeout=30)
+            contender.join(timeout=30)
+            self.assertFalse(holder.is_alive())
+            self.assertFalse(contender.is_alive())
+
+        self.assertNotIsInstance(outcomes.get("payment"), Exception, outcomes)
+        self.assertNotIsInstance(outcomes.get("cleanup"), Exception, outcomes)
+        self.assertEqual(outcomes["payment"].status_code, 200)
+        # skip_locked lets cleanup skip the in-flight payment without blocking.
+        self.assertEqual(
+            outcomes["cleanup"],
+            {"found": 1, "expired": 0, "skipped": 1, "failed": 0},
+        )
+        booking.refresh_from_db()
+        self.assertEqual(booking.status, "confirmed")
+        self.assertEqual(Payment.objects.filter(booking=booking).count(), 1)
+        self.assertEqual(
+            Notification.objects.filter(
+                notification_type=Notification.NotificationType.BOOKING_CONFIRMED
+            ).count(),
+            1,
+        )
+
+    def test_cancelled_booking_is_not_overwritten_by_concurrent_cleanup(self):
+        booking = self.make_pending_booking(expires_at=self.NOW)
+        cancel_url = f"/api/v1/bookings/{booking.pk}/cancel/"
+        holder_in_lock = threading.Event()
+        release_holder = threading.Event()
+        outcomes = {}
+        real_save = Booking.save
+
+        def gated_save(self, *args, **kwargs):
+            if self.pk == booking.pk and self.status == "cancelled":
+                holder_in_lock.set()
+                if not release_holder.wait(timeout=20):
+                    raise AssertionError("Cancel holder was not released in time")
+            return real_save(self, *args, **kwargs)
+
+        with patch.object(Booking, "save", autospec=True, side_effect=gated_save), patch(
+            "django.utils.timezone.now", return_value=self.NOW
+        ):
+            def hold_cancel():
+                try:
+                    outcomes["cancel"] = self.api_post(cancel_url)
+                except Exception as exc:  # noqa: BLE001
+                    outcomes["cancel"] = exc
+                finally:
+                    connections.close_all()
+
+            contender_done = threading.Event()
+
+            def contend_cleanup():
+                try:
+                    outcomes["cleanup"] = expire_pending_bookings(now=self.NOW)
+                except Exception as exc:  # noqa: BLE001
+                    outcomes["cleanup"] = exc
+                finally:
+                    contender_done.set()
+                    connections.close_all()
+
+            holder = threading.Thread(target=hold_cancel, name="pg-exp-cancel")
+            contender = threading.Thread(target=contend_cleanup, name="pg-exp-clean")
+            holder.start()
+            self.assertTrue(holder_in_lock.wait(timeout=15))
+            contender.start()
+            self.assertTrue(contender_done.wait(timeout=20))
+            release_holder.set()
+            holder.join(timeout=30)
+            contender.join(timeout=30)
+            self.assertFalse(holder.is_alive())
+            self.assertFalse(contender.is_alive())
+
+        self.assertNotIsInstance(outcomes.get("cancel"), Exception, outcomes)
+        self.assertNotIsInstance(outcomes.get("cleanup"), Exception, outcomes)
+        self.assertEqual(outcomes["cancel"].status_code, 200)
+        self.assertEqual(
+            outcomes["cleanup"],
+            {"found": 1, "expired": 0, "skipped": 1, "failed": 0},
+        )
+        booking.refresh_from_db()
+        self.assertEqual(booking.status, "cancelled")
+        self.assertFalse(Payment.objects.exists())
+
+    def test_multiple_cleanup_workers_do_not_double_process(self):
+        expired = [
+            self.make_pending_booking(
+                user=self.make_user(f"pgExpMulti{i}", f"+9891900001{i:02d}")
+            )
+            for i in range(6)
+        ]
+        active = self.make_pending_booking(
+            user=self.make_user("pgExpActive", "+989190000199"),
+            expires_at=self.NOW + timedelta(minutes=10),
+            start="11:00",
+            end="12:00",
+        )
+
+        def cleanup():
+            return expire_pending_bookings(now=self.NOW, batch_size=2)
+
+        results = self.run_concurrently([cleanup, cleanup], label="pg-exp-worker")
+        self.assertEqual(
+            sum(r["expired"] for r in results),
+            len(expired),
+            f"Unexpected cleanup stats: {results}",
+        )
+        self.assertEqual(sum(r["failed"] for r in results), 0)
+        self.assertEqual(
+            Booking.objects.filter(pk__in=[b.pk for b in expired], status="expired").count(),
+            len(expired),
+        )
+        active.refresh_from_db()
+        self.assertEqual(active.status, "pending")
+        self.assertEqual(Booking.objects.filter(status="expired").count(), len(expired))
+        self.assertFalse(Notification.objects.exists())

@@ -3,7 +3,7 @@ import uuid
 from datetime import datetime, timedelta, date as date_type
 from time import time as time_type
 
-from django.db import IntegrityError, transaction
+from django.db import DatabaseError, IntegrityError, transaction
 from django.db.models import Q
 from django.utils import timezone
 
@@ -353,3 +353,70 @@ def process_mock_payment(booking):
             )
 
         return payment
+
+DEFAULT_EXPIRATION_BATCH_SIZE = 100
+
+
+def expire_pending_bookings(now=None, batch_size=DEFAULT_EXPIRATION_BATCH_SIZE):
+    """Expire pending bookings whose ``expires_at <= now``.
+
+    Uses a single timezone-aware reference time and keyset-batched candidate
+    IDs to avoid loading all rows into memory. Eligible rows are locked with
+    ``select_for_update(skip_locked=True)`` and re-checked inside a small
+    transaction so competing cleanup workers, payments, and cancellations
+    cannot produce inconsistent statuses. ``Booking.expires_at`` is non-null,
+    so records without a timestamp cannot exist under the current schema and
+    are ignored by the ``expires_at__lte`` filter.
+
+    Returns stats: ``found``, ``expired``, ``skipped``, ``failed``.
+    """
+    if batch_size < 1:
+        raise ValueError("batch_size must be positive.")
+
+    now = now or timezone.now()
+    if not timezone.is_aware(now):
+        raise ValueError("now must be a timezone-aware datetime.")
+    stats = {"found": 0, "expired": 0, "skipped": 0, "failed": 0}
+    last_id = 0
+
+    while True:
+        batch_ids = list(
+            Booking.objects.filter(
+                status="pending",
+                expires_at__lte=now,
+                id__gt=last_id,
+            )
+            .order_by("id")
+            .values_list("id", flat=True)[:batch_size]
+        )
+        if not batch_ids:
+            break
+
+        last_id = batch_ids[-1]
+        stats["found"] += len(batch_ids)
+
+        for booking_id in batch_ids:
+            try:
+                with transaction.atomic():
+                    booking = (
+                        Booking.objects.select_for_update(skip_locked=True)
+                        .filter(pk=booking_id)
+                        .first()
+                    )
+                    if (
+                        booking is None
+                        or booking.status != "pending"
+                        or booking.expires_at > now
+                    ):
+                        stats["skipped"] += 1
+                        continue
+
+                    booking.status = "expired"
+                    # Mirrors existing expiration writes; Booking.save() runs
+                    # model logic and only the status column is updated.
+                    booking.save(update_fields=["status"])
+                    stats["expired"] += 1
+            except DatabaseError:
+                stats["failed"] += 1
+
+    return stats
