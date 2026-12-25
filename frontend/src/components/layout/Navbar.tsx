@@ -78,6 +78,17 @@ export function Navbar() {
             {status === 'authenticated' ? (
               <>
                 <NavLink
+                  to="/venues"
+                  className={({ isActive }) =>
+                    `group relative text-sm font-medium transition-colors ${
+                      isActive ? 'text-moss' : 'text-ink/65 hover:text-ink'
+                    }`
+                  }
+                >
+                  Venues
+                  <span className="absolute -bottom-1.5 left-0 h-px w-full origin-left scale-x-0 bg-moss transition-transform duration-300 group-hover:scale-x-100" />
+                </NavLink>
+                <NavLink
                   to="/dashboard"
                   className={({ isActive }) =>
                     `group relative text-sm font-medium transition-colors ${
@@ -174,6 +185,19 @@ export function Navbar() {
             ))}
             {status === 'authenticated' ? (
               <>
+                <NavLink
+                  to="/venues"
+                  onClick={closeMenu}
+                  className={({ isActive }) =>
+                    `rounded-xl px-3 py-3 text-base font-medium transition-colors ${
+                      isActive
+                        ? 'bg-moss/10 text-moss'
+                        : 'text-ink/80 hover:bg-ink/5 hover:text-ink'
+                    }`
+                  }
+                >
+                  Venues
+                </NavLink>
                 <NavLink
                   to="/dashboard"
                   onClick={closeMenu}

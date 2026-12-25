@@ -54,11 +54,20 @@ const LandingPage = lazy(() =>
 const LoginPage = lazy(() =>
   import('./pages/LoginPage').then((m) => ({ default: m.LoginPage })),
 )
+const PitchDetailPage = lazy(() =>
+  import('./pages/PitchDetailPage').then((m) => ({ default: m.PitchDetailPage })),
+)
 const ProfilePage = lazy(() =>
   import('./pages/ProfilePage').then((m) => ({ default: m.ProfilePage })),
 )
 const SignUpPage = lazy(() =>
   import('./pages/SignUpPage').then((m) => ({ default: m.SignUpPage })),
+)
+const VenueDetailPage = lazy(() =>
+  import('./pages/VenueDetailPage').then((m) => ({ default: m.VenueDetailPage })),
+)
+const VenuesPage = lazy(() =>
+  import('./pages/VenuesPage').then((m) => ({ default: m.VenuesPage })),
 )
 
 function App() {
@@ -94,6 +103,23 @@ function App() {
                 </RequireAuth>
               }
             />
+            <Route
+              path="/venues"
+              element={
+                <RequireAuth>
+                  <VenuesPage />
+                </RequireAuth>
+              }
+            />
+            <Route
+              path="/venues/:id"
+              element={
+                <RequireAuth>
+                  <VenueDetailPage />
+                </RequireAuth>
+              }
+            />
+            <Route path="/pitches/:id" element={<PitchDetailPage />} />
             <Route
               path="/admin"
               element={
