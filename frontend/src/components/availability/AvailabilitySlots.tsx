@@ -12,6 +12,7 @@ type AvailabilitySlotsProps = {
   slots: AvailableSlot[]
   selectedSlot: AvailableSlot | null
   slotMinutes: number
+  disabled?: boolean
   onSelectSlot: (slot: AvailableSlot) => void
 }
 
@@ -21,6 +22,7 @@ export function AvailabilitySlots({
   slots,
   selectedSlot,
   slotMinutes,
+  disabled = false,
   onSelectSlot,
 }: AvailabilitySlotsProps) {
   const availableCount = slots.filter((slot) => slot.is_available).length
@@ -73,7 +75,7 @@ export function AvailabilitySlots({
             <button
               key={`${slot.start}-${slot.end}`}
               type="button"
-              disabled={!slot.is_available}
+              disabled={disabled || !slot.is_available}
               aria-pressed={isSelected}
               aria-label={`${slot.start} to ${slot.end}${slot.is_available ? '' : ', unavailable'}`}
               onClick={() => onSelectSlot(slot)}
@@ -81,7 +83,7 @@ export function AvailabilitySlots({
                 'flex flex-col items-center justify-center gap-0.5 rounded-2xl border px-3 py-3 text-center transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-moss',
                 isSelected
                   ? 'border-forest bg-forest text-cream shadow-sm'
-                  : slot.is_available
+                  : slot.is_available && !disabled
                     ? 'border-ink/15 bg-white text-ink hover:border-forest hover:bg-lime/30'
                     : 'cursor-not-allowed border-ink/8 bg-ink/[0.03] text-stone/50',
               ].join(' ')}

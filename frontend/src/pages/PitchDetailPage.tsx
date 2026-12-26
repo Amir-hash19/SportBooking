@@ -8,7 +8,7 @@ import {
   Users,
   UtensilsCrossed,
 } from 'lucide-react'
-import { useParams } from 'react-router-dom'
+import { useParams, useSearchParams } from 'react-router-dom'
 
 import { AvailabilitySection } from '../components/availability/AvailabilitySection'
 import { DiscoveryImage } from '../components/discovery/DiscoveryImage'
@@ -49,7 +49,19 @@ function DetailField({ label, value }: { label: string; value: string }) {
   )
 }
 
-function PitchContent({ pitch }: { pitch: CustomerPitchDetail }) {
+type PitchContentProps = {
+  pitch: CustomerPitchDetail
+  activeBookingId: number | null
+  onBookingCreated: (bookingId: number) => void
+  onClearBooking: () => void
+}
+
+function PitchContent({
+  pitch,
+  activeBookingId,
+  onBookingCreated,
+  onClearBooking,
+}: PitchContentProps) {
   const amenities = amenityLabels.filter(({ key }) => pitch[key])
   const schedules = [...pitch.schedules].sort(
     (a, b) => dayOrder.indexOf(a.day_of_week) - dayOrder.indexOf(b.day_of_week),
@@ -127,7 +139,14 @@ function PitchContent({ pitch }: { pitch: CustomerPitchDetail }) {
         />
       </section>
 
-      <AvailabilitySection pitchId={pitch.id} pitchName={pitch.pitch_name} />
+      <AvailabilitySection
+        pitchId={pitch.id}
+        pitchName={pitch.pitch_name}
+        venueName={pitch.venue_name}
+        activeBookingId={activeBookingId}
+        onBookingCreated={onBookingCreated}
+        onClearBooking={onClearBooking}
+      />
 
       {amenities.length > 0 ? (
         <section className="rounded-3xl border border-ink/10 bg-white/70 p-5 sm:p-6">
@@ -190,12 +209,25 @@ function PitchContent({ pitch }: { pitch: CustomerPitchDetail }) {
 export function PitchDetailPage() {
   const params = useParams<{ id: string }>()
   const id = params.id && /^\d+$/.test(params.id) ? Number(params.id) : null
+  const [searchParams, setSearchParams] = useSearchParams()
+  const rawBookingId = searchParams.get('booking')
+  const activeBookingId =
+    rawBookingId && /^[1-9]\d*$/.test(rawBookingId)
+      ? Number(rawBookingId)
+      : null
   const { data, error, notFound, isLoading, reload } = useDiscoveryDetail(
     id,
     getPitch,
     'We couldn’t load this pitch. Please try again.',
   )
   usePageTitle(data ? `${data.pitch_name} — SportBooking` : 'Pitch details — SportBooking')
+
+  function setBookingParam(bookingId: number | null) {
+    const next = new URLSearchParams(searchParams)
+    if (bookingId === null) next.delete('booking')
+    else next.set('booking', String(bookingId))
+    setSearchParams(next, { replace: true })
+  }
 
   return (
     <DiscoveryPageLayout>
@@ -235,7 +267,12 @@ export function PitchDetailPage() {
           <span className="sr-only">Loading pitch…</span>
         </div>
       ) : (
-        <PitchContent pitch={data} />
+        <PitchContent
+          pitch={data}
+          activeBookingId={activeBookingId}
+          onBookingCreated={setBookingParam}
+          onClearBooking={() => setBookingParam(null)}
+        />
       )}
     </DiscoveryPageLayout>
   )

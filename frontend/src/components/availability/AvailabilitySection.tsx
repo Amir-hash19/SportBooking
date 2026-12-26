@@ -7,6 +7,8 @@ import {
   todayInBookingTimeZone,
 } from '../../lib/date/bookingDate'
 import type { BookingDate } from '../../lib/date/bookingDate'
+import { BookingFlow } from '../booking/BookingFlow'
+import { FormAlert } from '../auth/FormAlert'
 import { ButtonLink } from '../ui/Button'
 import {
   DiscoveryEmptyState,
@@ -39,12 +41,20 @@ function AvailabilitySlotSkeleton() {
 type AvailabilitySectionProps = {
   pitchId: number
   pitchName: string
+  venueName: string
+  activeBookingId: number | null
+  onBookingCreated: (bookingId: number) => void
+  onClearBooking: () => void
 }
 
-/** Availability discovery and single-slot selection for a pitch. */
+/** Availability discovery, slot selection and the booking/payment flow. */
 export function AvailabilitySection({
   pitchId,
   pitchName,
+  venueName,
+  activeBookingId,
+  onBookingCreated,
+  onClearBooking,
 }: AvailabilitySectionProps) {
   // Date and slot live in one state object so a date change clears the slot
   // in the same event, without cascading effects.
@@ -81,8 +91,12 @@ export function AvailabilitySection({
   }
 
   function handleSelectSlot(slot: AvailableSlot) {
-    if (!slot.is_available) return
+    if (!slot.is_available || activeBookingId !== null) return
     setSelection((current) => ({ ...current, slot }))
+  }
+
+  function handleClearSelection() {
+    setSelection({ date: todayInBookingTimeZone(), slot: null })
   }
 
   const isPastDate =
@@ -107,6 +121,13 @@ export function AvailabilitySection({
         selectedDate={selectedDate}
         onSelectDate={handleSelectDate}
       />
+
+      {activeBookingId !== null ? (
+        <FormAlert tone="info">
+          A booking is already in progress below. Finish or resolve it before
+          choosing a different time slot.
+        </FormAlert>
+      ) : null}
 
       {isPastDate ? (
         <DiscoveryEmptyState
@@ -146,9 +167,22 @@ export function AvailabilitySection({
           slots={data.slots}
           selectedSlot={selectedSlot}
           slotMinutes={data.slot_minutes}
+          disabled={activeBookingId !== null}
           onSelectSlot={handleSelectSlot}
         />
       )}
+
+      <BookingFlow
+        pitchId={pitchId}
+        pitchName={pitchName}
+        venueName={venueName}
+        selected={selectedSlot ? { date: selectedDate, slot: selectedSlot } : null}
+        activeBookingId={activeBookingId}
+        onBookingCreated={onBookingCreated}
+        onClearBooking={onClearBooking}
+        onClearSelection={handleClearSelection}
+        onRefreshAvailability={reload}
+      />
     </section>
   )
 }
