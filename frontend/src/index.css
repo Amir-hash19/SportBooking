@@ -1,0 +1,95 @@
+@import "tailwindcss";
+
+@theme {
+  --font-sans: "Inter Variable", "Inter", ui-sans-serif, system-ui, sans-serif;
+  --font-display: "Manrope Variable", "Manrope", "Inter Variable", "Inter", ui-sans-serif, system-ui, sans-serif;
+
+  --color-cream: #f7f6f0;
+  --color-sand: #ece9dd;
+  --color-ink: #0a1f16;
+  --color-forest: #0d3527;
+  --color-moss: #17624a;
+  --color-leaf: #2f8b68;
+  --color-lime: #d9f75f;
+  --color-lime-soft: #eafbab;
+  --color-stone: #5f6b64;
+  --color-gold: #e3b74e;
+  --color-danger: #a8322a;
+  --color-danger-soft: #fbecea;
+
+  --animate-fade-up: fade-up 0.7s cubic-bezier(0.22, 1, 0.36, 1) both;
+  --animate-fade-in: fade-in 0.9s ease-out both;
+}
+
+@keyframes fade-up {
+  from {
+    opacity: 0;
+    transform: translateY(1.25rem);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes fade-in {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+@layer base {
+  html {
+    scroll-behavior: smooth;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    html {
+      scroll-behavior: auto;
+    }
+  }
+
+  body {
+    @apply bg-cream font-sans text-ink antialiased;
+  }
+
+  ::selection {
+    @apply bg-lime text-ink;
+  }
+
+  :focus-visible {
+    outline: 2px solid var(--color-leaf);
+    outline-offset: 3px;
+  }
+
+  img {
+    @apply select-none;
+  }
+}
+
+@layer utilities {
+  .grid-lines {
+    background-image:
+      linear-gradient(to right, rgb(10 31 22 / 0.055) 1px, transparent 1px),
+      linear-gradient(to bottom, rgb(10 31 22 / 0.055) 1px, transparent 1px);
+    background-size: 64px 64px;
+  }
+
+  .grid-lines-light {
+    background-image:
+      linear-gradient(to right, rgb(255 255 255 / 0.06) 1px, transparent 1px),
+      linear-gradient(to bottom, rgb(255 255 255 / 0.06) 1px, transparent 1px);
+    background-size: 64px 64px;
+  }
+
+  .hero-glow {
+    background: radial-gradient(
+      circle at 76% 26%,
+      rgb(217 247 95 / 0.42),
+      transparent 52%
+    );
+  }
+}

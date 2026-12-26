@@ -2,7 +2,9 @@ import logging
 
 from datetime import datetime, timedelta, date as date_type
 from datetime import datetime, timedelta, time
-from django.db import IntegrityError
+from django.db import IntegrityError, transaction
+from django.shortcuts import get_object_or_404
+from django.utils import timezone
 from django.utils.decorators import method_decorator
 from django.views.decorators.cache import cache_page
 from django_filters.rest_framework import DjangoFilterBackend
@@ -16,7 +18,13 @@ from rest_framework.generics import (
     RetrieveUpdateDestroyAPIView
 )
 from rest_framework.permissions import AllowAny, IsAuthenticated
-from backend.apps.accounts.permissions import IsComplexManager, IsProfileComplete, IsSuperAdmin, IsPitchOwner
+from backend.apps.accounts.permissions import (
+    IsComplexManager,
+    IsPitchOwner,
+    IsProfileComplete,
+    IsSuperAdmin,
+    is_super_admin,
+)
 from rest_framework.response import Response
 from rest_framework.views import APIView
 from rest_framework_simplejwt.tokens import RefreshToken, TokenError
@@ -34,7 +42,8 @@ from django.core.cache import cache
 from .serializers import PitchSerializer, PitchScheduleSerializer
 
 from .utils import merge_time_ranges
-from .filters import Pitchfilter
+from .filters import Pitchfilter, VenueFilter, AdminPitchFilter
+from .visibility import CUSTOMER_VENUE_VISIBILITY, CUSTOMER_PITCH_VISIBILITY
 
 from drf_spectacular.utils import (
     extend_schema,
@@ -44,6 +53,32 @@ from drf_spectacular.utils import (
 
 from drf_spectacular.utils import extend_schema
 
+
+logger = logging.getLogger(__name__)
+
+
+def log_admin_venue_action(
+    request,
+    *,
+    event,
+    action,
+    target_id,
+    previous_value,
+    new_value,
+):
+    """Log a privileged venue/pitch action without personal identifiers."""
+    logger.info(
+        "Admin venue management action",
+        extra={
+            "event": event,
+            "admin_id": getattr(request.user, "id", None),
+            "target_id": target_id,
+            "action": action,
+            "previous_value": previous_value,
+            "new_value": new_value,
+            "timestamp": timezone.now().isoformat(),
+        },
+    )
 
 
 class CreateVenueView(VenueCreateMixin, CreateAPIView):
@@ -61,13 +96,16 @@ class CreateVenueView(VenueCreateMixin, CreateAPIView):
 
 class ListVenueView(ListAPIView):
     """
-        API endpoint for listing venues with filtering, caching, and pagination.
-        Supports search, ordering, and role-based cached responses for improved
-        performance.
+        API endpoint for listing publicly discoverable venues.
     """
     permission_classes = [IsAuthenticated]
     # throttle_classes = [VenueListThrottle]
-    queryset = Venue.objects.select_related("manager").order_by("-created_at")
+    queryset = (
+        Venue.objects.filter(**CUSTOMER_VENUE_VISIBILITY)
+        .select_related("manager")
+        .prefetch_related("pitches__images")
+        .order_by("-created_at")
+    )
     serializer_class = serializers.ListVenueSerializer
     pagination_class = VenuePagination
     filter_backends = [
@@ -76,27 +114,19 @@ class ListVenueView(ListAPIView):
         filters.OrderingFilter,
     ]
 
-    def get_cache_key(self, request):
-        """
-            Generate a cache key based on user type and query parameters.
-        """
-        user_type = "admin" if request.user.is_superuser else "user"
-        return f"venue_list_{user_type}_{request.GET.urlencode()}"
-    
 
-    def list(self, request, *args, **kwargs):
-        """
-            Return a cached or freshly generated list of venues.
-        """
-        cache_key = self.get_cache_key(request)
-        cached = cache.get(cache_key)
-        if cached:
-            return Response(cached)
-        
-        response = super().list(request, *args, **kwargs)
-        cache.set(cache_key, response.data, 60 * 20)
-        return response
-            
+class VenueDetailView(RetrieveAPIView):
+    """
+        API endpoint for retrieving a single publicly discoverable venue by id.
+        Matches the venue list visibility and role-aware fields.
+    """
+    permission_classes = [IsAuthenticated]
+    queryset = (
+        Venue.objects.filter(**CUSTOMER_VENUE_VISIBILITY)
+        .select_related("manager")
+        .prefetch_related("pitches__images")
+    )
+    serializer_class = serializers.ListVenueSerializer
 
 
 
@@ -130,85 +160,17 @@ class PitchCreateView(APIView):
 
 
 
-class PitchAvailableSlotsAPIView(APIView):
-    permission_classes = [IsAuthenticated]
-
-
-    def get(self, request, pitch_id):
-       
-        day_str = request.query_params.get("day")
-        date_str = request.query_params.get("date")  
-        slot_minutes = int(request.query_params.get("slot", 60))
-
-        if not day_str or not date_str:
-            return Response(
-                {"detail": "data or day must be given."},
-                status=status.HTTP_400_BAD_REQUEST,
-            )
-
-        try:
-            day = int(day_str)
-            booking_date = date_type.fromisoformat(date_str)
-        except ValueError:
-            return Response({"detail": "data or day is invalid."}, status=400)
-
-        try:
-            pitch = Pitch.objects.get(id=pitch_id, is_active=True)
-        except Pitch.DoesNotExist:
-            return Response({"detail": "pitch did not."}, status=404)
-
-        schedules = PitchSchedule.objects.filter(pitch=pitch, day_of_week=day)
-        merged_schedules = merge_time_ranges(schedules)
-
-       
-        booked = Booking.objects.filter(
-            pitch=pitch,
-            booking_date=booking_date,
-            status__in=["pending", "confirmed"],
-        ).values_list("start_time", "end_time")
-
-        booked_ranges = list(booked)
-
-        result = []
-        for start_time, end_time in merged_schedules:
-            current = datetime.combine(booking_date, start_time)
-            end = datetime.combine(booking_date, end_time)
-
-            while current + timedelta(minutes=slot_minutes) <= end:
-                slot_start = current.time()
-                slot_end = (current + timedelta(minutes=slot_minutes)).time()
-
-                is_available = not any(
-                    slot_start < b_end and slot_end > b_start
-                    for b_start, b_end in booked_ranges
-                )
-
-                result.append({
-                    "start": slot_start.strftime("%H:%M"),
-                    "end": slot_end.strftime("%H:%M"),
-                    "is_available": is_available,
-                })
-                current += timedelta(minutes=slot_minutes)
-
-        return Response({
-            "pitch_id": pitch_id,
-            "date": date_str,
-            "day": day,
-            "slot_minutes": slot_minutes,
-            "slots": result,
-        })
-    
-
-
-
-
 class RetrievePitchView(RetrieveAPIView):
     """
-        API endpoint for retrieving a single active Pitch.
+        API endpoint for retrieving a single publicly discoverable Pitch.
         Exposes detailed pitch information including related venue data.
     """
     permission_classes = [AllowAny]
-    queryset = Pitch.objects.select_related("venue").filter(is_active=True)
+    queryset = (
+        Pitch.objects.select_related("venue")
+        .prefetch_related("images")
+        .filter(**CUSTOMER_PITCH_VISIBILITY)
+    )
     serializer_class = serializers.PitchRetrieveSerializer
 
 
@@ -220,11 +182,13 @@ class PitchListView(ListAPIView):
     """
         API endpoint for listing pitches with filtering and role-based output.
         Returns different serializer representations for super admins and
-        regular users, and restricts inactive pitches for non-admin users.
+        customers, and restricts customers to publicly discoverable pitches.
     """
     permission_classes = [AllowAny]
-    filter_backends = [DjangoFilterBackend, OrderingFilter]
+    pagination_class = VenuePagination
+    filter_backends = [DjangoFilterBackend, filters.SearchFilter, OrderingFilter]
     filterset_class = Pitchfilter
+    search_fields = ["pitch_name", "venue__venue_name"]
     ordering_fields = ['price_per_hour', 'created_at']
     ordering = ['created_at']
 
@@ -232,24 +196,23 @@ class PitchListView(ListAPIView):
         """
             Check whether the requesting user belongs to the SuperAdmin group.
         """
-        user = self.request.user
-        return user.is_authenticated and user.groups.filter(name="SuperAdmin").exists()
+        return is_super_admin(self.request.user)
        
 
 
     def get_serializer_class(self):
         if self._is_super_admin():
             return serializers.PitchAdminListSerializer
-        return serializers.PitchListSerializer
+        return serializers.CustomerPitchListSerializer
 
     def get_queryset(self):
         """
             Return queryset filtered by user permissions.
         """
-        qs = Pitch.objects.select_related('venue')
+        qs = Pitch.objects.select_related('venue').prefetch_related('images')
         if not self._is_super_admin():
-            qs = qs.filter(is_active=True)
-        return qs    
+            qs = qs.filter(**CUSTOMER_PITCH_VISIBILITY)
+        return qs
 
 
 
@@ -270,4 +233,173 @@ class PitchUpdateDeleteView(RetrieveUpdateDestroyAPIView):
         """
         return Pitch.objects.select_related('venue').filter(
             venue__manager=self.request.user
+        )
+
+
+class AdminVenueListView(ListAPIView):
+    """SuperAdmin-only global venue list with pagination and filtering."""
+
+    permission_classes = [IsSuperAdmin]
+    serializer_class = serializers.AdminVenueSerializer
+    pagination_class = VenuePagination
+    filter_backends = [
+        DjangoFilterBackend,
+        filters.SearchFilter,
+        filters.OrderingFilter,
+    ]
+    filterset_class = VenueFilter
+    search_fields = [
+        "venue_name",
+        "description",
+        "address",
+        "phone",
+        "manager__name",
+        "manager__last_name",
+    ]
+    ordering_fields = ["venue_name", "created_at", "updated_at"]
+    ordering = ["-created_at"]
+
+    def get_queryset(self):
+        return Venue.objects.select_related("manager").all()
+
+
+class AdminVenueDetailView(RetrieveAPIView):
+    """SuperAdmin-only venue detail with manager and pitch information."""
+
+    permission_classes = [IsSuperAdmin]
+    serializer_class = serializers.AdminVenueDetailSerializer
+
+    def get_queryset(self):
+        return Venue.objects.select_related("manager").prefetch_related("pitches")
+
+
+class AdminVenueStatusView(APIView):
+    """Activate/deactivate and verify/unverify a venue (SuperAdmin only)."""
+
+    permission_classes = [IsSuperAdmin]
+    serializer_class = serializers.AdminVenueStatusSerializer
+    http_method_names = ["patch", "options"]
+
+    def patch(self, request, pk):
+        with transaction.atomic():
+            venue = get_object_or_404(
+                Venue.objects.select_for_update(), pk=pk
+            )
+            serializer = self.serializer_class(data=request.data)
+            serializer.is_valid(raise_exception=True)
+
+            changes = {}
+            for field_name in ("is_active", "is_verified"):
+                if field_name in serializer.validated_data:
+                    new_value = serializer.validated_data[field_name]
+                    old_value = getattr(venue, field_name)
+                    if old_value != new_value:
+                        setattr(venue, field_name, new_value)
+                        changes[field_name] = (old_value, new_value)
+
+            if changes:
+                venue.save(update_fields=list(changes.keys()) + ["updated_at"])
+
+        for field_name, (old_value, new_value) in changes.items():
+            log_admin_venue_action(
+                request,
+                event="admin_venue_status_changed",
+                action=f"set_{field_name}",
+                target_id=venue.id,
+                previous_value=old_value,
+                new_value=new_value,
+            )
+
+        payload = {
+            "message": "Venue status updated."
+            if changes
+            else "Venue status unchanged.",
+            "venue_id": venue.id,
+            "is_active": venue.is_active,
+            "is_verified": venue.is_verified,
+        }
+        return Response(payload, status=status.HTTP_200_OK)
+
+
+class AdminPitchListView(ListAPIView):
+    """SuperAdmin-only global pitch list with pagination and filtering."""
+
+    permission_classes = [IsSuperAdmin]
+    serializer_class = serializers.AdminPitchSerializer
+    pagination_class = VenuePagination
+    filter_backends = [
+        DjangoFilterBackend,
+        filters.SearchFilter,
+        filters.OrderingFilter,
+    ]
+    filterset_class = AdminPitchFilter
+    search_fields = [
+        "pitch_name",
+        "venue__venue_name",
+        "venue__manager__name",
+        "venue__manager__last_name",
+    ]
+    ordering_fields = ["pitch_name", "price_per_hour", "created_at"]
+    ordering = ["-created_at"]
+
+    def get_queryset(self):
+        return Pitch.objects.select_related("venue", "venue__manager").all()
+
+
+class AdminPitchDetailView(RetrieveAPIView):
+    """SuperAdmin-only pitch detail with venue and owner information."""
+
+    permission_classes = [IsSuperAdmin]
+    serializer_class = serializers.AdminPitchDetailSerializer
+
+    def get_queryset(self):
+        return Pitch.objects.select_related("venue", "venue__manager").prefetch_related(
+            "schedules"
+        )
+
+
+class AdminPitchStatusView(APIView):
+    """Activate/deactivate a pitch across any venue (SuperAdmin only)."""
+
+    permission_classes = [IsSuperAdmin]
+    serializer_class = serializers.AdminPitchStatusSerializer
+    http_method_names = ["patch", "options"]
+
+    def patch(self, request, pk):
+        with transaction.atomic():
+            pitch = get_object_or_404(
+                Pitch.objects.select_for_update(), pk=pk
+            )
+            serializer = self.serializer_class(data=request.data)
+            serializer.is_valid(raise_exception=True)
+
+            previous_value = pitch.is_active
+            new_value = serializer.validated_data["is_active"]
+
+            if previous_value != new_value:
+                pitch.is_active = new_value
+                pitch.save(update_fields=["is_active", "updated_at"])
+
+        log_admin_venue_action(
+            request,
+            event="admin_pitch_status_changed",
+            action="activate" if new_value else "deactivate",
+            target_id=pitch.id,
+            previous_value=previous_value,
+            new_value=new_value,
+        )
+
+        if previous_value == new_value:
+            state_message = "active" if new_value else "inactive"
+            message = f"Pitch is already {state_message}."
+        else:
+            message = "Pitch activated." if new_value else "Pitch deactivated."
+
+        return Response(
+            {
+                "message": message,
+                "pitch_id": pitch.id,
+                "is_active": new_value,
+            },
+            status=status.HTTP_200_OK,
         )

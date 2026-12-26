@@ -13,6 +13,7 @@ class UserFilter(django_filters.FilterSet):
     )
     is_complex_manager = django_filters.BooleanFilter(field_name="is_complex_manager")
     is_staff = django_filters.BooleanFilter(field_name="is_staff")
+    is_active = django_filters.BooleanFilter(field_name="is_active")
 
     class Meta:
         model = UserAccount
@@ -21,6 +22,7 @@ class UserFilter(django_filters.FilterSet):
             "date_created_to",
             "is_complex_manager",
             "is_staff",
+            "is_active",
         ]
 
 

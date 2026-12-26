@@ -1,8 +1,13 @@
 import logging
 
-from django.db import IntegrityError
-from django.utils.decorators import method_decorator
-from django.views.decorators.cache import cache_page
+from datetime import timedelta
+from decimal import Decimal
+
+from django.db import IntegrityError, transaction
+from django.db.models import Count, OuterRef, Q, Subquery, Sum
+from django.db.models.functions import TruncDate
+from django.shortcuts import get_object_or_404
+from django.utils import timezone
 from django_filters.rest_framework import DjangoFilterBackend
 from rest_framework import filters, status
 from rest_framework.generics import (
@@ -16,11 +21,15 @@ from rest_framework.response import Response
 from rest_framework.views import APIView
 from rest_framework_simplejwt.tokens import RefreshToken, TokenError
 
+from backend.apps.bookings.models import Booking, Payment
+from backend.apps.notifications.models import Notification
+from backend.apps.venues.models import Image as PitchImage, Pitch, Venue
+
 from . import serializers
 from .filters import UserFilter, ComplexManagerRequestFilter
 from .models import UserAccount, Profile, ComplexManagerRequest
 from .paginations import UserPagination
-from .permissions import IsSuperAdmin
+from .permissions import IsSuperAdmin, SUPER_ADMIN_GROUP, is_super_admin, super_admin_count
 from .throttles import UserListThrottle
 
 from drf_spectacular.utils import (
@@ -34,6 +43,30 @@ from drf_spectacular.utils import extend_schema
 
 
 logger = logging.getLogger(__name__)
+
+
+def log_admin_user_action(
+    request,
+    *,
+    event,
+    action,
+    target_user_id,
+    previous_value,
+    new_value,
+):
+    """Log privileged user-management actions without personal identifiers."""
+    logger.info(
+        "Admin user management action",
+        extra={
+            "event": event,
+            "admin_id": getattr(request.user, "id", None),
+            "target_user_id": target_user_id,
+            "action": action,
+            "previous_value": previous_value,
+            "new_value": new_value,
+            "timestamp": timezone.now().isoformat(),
+        },
+    )
 
 
 class CreateUserAccountView(APIView):
@@ -208,11 +241,11 @@ class LoginView(APIView):
             )
         
         logger.info(
-            "User login Successful",
+            "User login successful",
             extra={
-                "user_id":user.id,
-                "phone_number": user.phone_number
-            }
+                "event": "user_login_success",
+                "user_id": user.id,
+            },
         )
 
         return Response(
@@ -223,9 +256,13 @@ class LoginView(APIView):
                     "access": str(refresh.access_token),
                     "refresh": str(refresh),
                     "user": {
-                        "email": str(user.phone_number),
+                        "id": user.id,
                         "name": user.name,
                         "last_name": user.last_name,
+                        "phone_number": str(user.phone_number),
+                        "email": user.email,
+                        "is_super_admin": is_super_admin(user),
+                        "is_complex_manager": user.is_complex_manager,
                     },
                 },
             },
@@ -247,7 +284,9 @@ class CreateAdminUserView(APIView):
             request=serializers.AddAdminUserSerializer
     )
     def post(self, request):
-        serializer = self.serializer_class(data=request.data)
+        serializer = self.serializer_class(
+            data=request.data, context={"request": request}
+        )
 
         serializer.is_valid(raise_exception=True)
 
@@ -259,16 +298,13 @@ class CreateAdminUserView(APIView):
             )    
             raise
 
-        logger.info(
-            "User promoted to SuperAdmin",
-            extra={
-                "event": "promote_superadmin",
-                "performed_by":request.user.id,
-                "target_user_id":user.id,
-                "ip":request.META.get("REMOTE_ADDR"),
-                "method": request.method
-                
-            }
+        log_admin_user_action(
+            request,
+            event="promote_superadmin",
+            action="promote_superadmin",
+            target_user_id=user.id,
+            previous_value=False,
+            new_value=True,
         )
 
         return Response(
@@ -335,7 +371,6 @@ class SubmitComplexManagerRequestView(APIView):
         )
 
 
-@method_decorator(cache_page(60 * 15), name="dispatch")
 class UserListView(ListAPIView):
     """
         api will return a list of users with their profiles for admin
@@ -351,7 +386,7 @@ class UserListView(ListAPIView):
 
     """
     permission_classes = [IsSuperAdmin]
-    serializer_class = serializers.ListUserSerializer
+    serializer_class = serializers.AdminUserSerializer
     throttle_classes = [UserListThrottle]
     pagination_class = UserPagination
     filter_backends = [
@@ -360,7 +395,7 @@ class UserListView(ListAPIView):
         filters.OrderingFilter,
     ]
 
-    search_fields = ["phone_number", "email"]
+    search_fields = ["name", "last_name", "phone_number", "email"]
     filterset_class = UserFilter
     
     def list(self, request, *args, **kwargs):
@@ -377,19 +412,10 @@ class UserListView(ListAPIView):
         return super().list(request, *args, **kwargs)
 
     def get_queryset(self):
-        return UserAccount.objects.select_related("profile").only(
-            "name",
-            "last_name",
-            "email",
-            "phone_number",
-            "national_id",
-            "is_complex_manager",
-            "is_staff",
-            "date_created",
-            "profile__avatar",
-            "profile__address",
-            "profile__gender",
-            "profile__second_number",
+        return (
+            UserAccount.objects.select_related("profile")
+            .prefetch_related("groups")
+            .all()
         )
 
 
@@ -414,6 +440,281 @@ class DetailUserAccount(RetrieveAPIView):
         return UserAccount.objects.select_related("profile").get(
             pk=self.request.user.pk
         )
+
+
+class AdminUserDetailView(RetrieveAPIView):
+    """Retrieve one user's administrative fields for SuperAdmins only."""
+
+    permission_classes = [IsSuperAdmin]
+    throttle_classes = [UserListThrottle]
+    serializer_class = serializers.AdminUserSerializer
+
+    def get_queryset(self):
+        return (
+            UserAccount.objects.select_related("profile")
+            .prefetch_related("groups")
+            .all()
+        )
+
+    def get_object(self):
+        user = super().get_object()
+        log_admin_user_action(
+            self.request,
+            event="admin_user_detail_viewed",
+            action="view",
+            target_user_id=user.id,
+            previous_value=None,
+            new_value=None,
+        )
+        return user
+
+
+class AdminUserStatusView(APIView):
+    """Activate or deactivate a user via one explicit PATCH operation."""
+
+    permission_classes = [IsSuperAdmin]
+    throttle_classes = [UserListThrottle]
+    serializer_class = serializers.UserStatusSerializer
+    http_method_names = ["patch", "options"]
+
+    def patch(self, request, pk):
+        with transaction.atomic():
+            target_user = get_object_or_404(
+                UserAccount.objects.select_for_update().prefetch_related("groups"),
+                pk=pk,
+            )
+
+            serializer = self.serializer_class(
+                data=request.data,
+                context={"request": request, "target_user": target_user},
+            )
+            serializer.is_valid(raise_exception=True)
+
+            previous_value = target_user.is_active
+            new_value = serializer.validated_data["is_active"]
+
+            # Re-check the last-SuperAdmin invariant under row lock.
+            if (
+                previous_value
+                and not new_value
+                and target_user.groups.filter(name=SUPER_ADMIN_GROUP).exists()
+                and super_admin_count() <= 1
+            ):
+                return Response(
+                    {"is_active": ["Cannot deactivate the last SuperAdmin."]},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+
+            if previous_value != new_value:
+                target_user.is_active = new_value
+                target_user.save(update_fields=["is_active", "updated_at"])
+
+        action = "activate" if new_value else "deactivate"
+        log_admin_user_action(
+            request,
+            event="admin_user_status_changed",
+            action=action,
+            target_user_id=target_user.id,
+            previous_value=previous_value,
+            new_value=new_value,
+        )
+
+        if previous_value == new_value:
+            state_message = "active" if new_value else "inactive"
+            message = f"User is already {state_message}."
+        else:
+            message = "User activated." if new_value else "User deactivated."
+
+        return Response(
+            {
+                "message": message,
+                "user_id": target_user.id,
+                "is_active": new_value,
+            },
+            status=status.HTTP_200_OK,
+        )
+
+
+class DashboardStatsView(APIView):
+    """Aggregate dashboard counters for the authenticated user only."""
+
+    permission_classes = [IsAuthenticated]
+    throttle_classes = [UserListThrottle]
+
+    @extend_schema(
+        summary="get current user dashboard statistics",
+        responses=serializers.DashboardStatsSerializer,
+    )
+    def get(self, request):
+        upcoming = Q(
+            booking_date__gte=timezone.localdate(),
+            status__in=["pending", "confirmed"],
+        )
+        stats = Booking.objects.filter(user=request.user).aggregate(
+            total_bookings=Count("id"),
+            pending_bookings=Count("id", filter=Q(status="pending")),
+            confirmed_bookings=Count("id", filter=Q(status="confirmed")),
+            cancelled_bookings=Count("id", filter=Q(status="cancelled")),
+            expired_bookings=Count("id", filter=Q(status="expired")),
+            upcoming_bookings=Count("id", filter=upcoming),
+            total_paid=Sum("payment__amount", filter=Q(payment__status="success")),
+        )
+        stats["total_paid"] = stats["total_paid"] or 0
+        first_image = PitchImage.objects.filter(pitch=OuterRef("pitch")).order_by(
+            "uploaded_at"
+        ).values("image")[:1]
+        stats["next_upcoming_booking"] = (
+            Booking.objects.select_related("pitch__venue", "payment")
+            .annotate(_venue_image_name=Subquery(first_image))
+            .filter(user=request.user)
+            .filter(upcoming)
+            .order_by("booking_date", "start_time", "id")
+            .first()
+        )
+        stats["unread_notifications_count"] = Notification.objects.filter(
+            user=request.user, is_read=False
+        ).count()
+
+        return Response(
+            serializers.DashboardStatsSerializer(
+                stats, context={"request": request}
+            ).data
+        )
+
+
+class AdminDashboardStatsView(APIView):
+    """SuperAdmin-only global dashboard overview built from ORM aggregates.
+
+    Every counter is computed with a database-level aggregate; no model
+    instances are loaded for the statistics. Payment figures are explicitly
+    based on mock payment records and are never presented as verified revenue.
+    """
+
+    permission_classes = [IsSuperAdmin]
+
+    @staticmethod
+    def _daily_booking_counts(start, end, tzinfo):
+        """Return ``[{"date": ..., "count": ...}]`` with zero-filled days."""
+        rows = (
+            Booking.objects.filter(created_at__date__range=(start, end))
+            .annotate(day=TruncDate("created_at", tzinfo=tzinfo))
+            .values("day")
+            .annotate(count=Count("id"))
+            .order_by("day")
+        )
+        counts = {row["day"]: row["count"] for row in rows}
+        days = []
+        for offset in range((end - start).days + 1):
+            day = start + timedelta(days=offset)
+            days.append({"date": day, "count": counts.get(day, 0)})
+        return days
+
+    @extend_schema(
+        summary="get SuperAdmin dashboard statistics",
+        responses=serializers.AdminDashboardStatsSerializer,
+    )
+    def get(self, request):
+        today = timezone.localdate()
+        last_7_start = today - timedelta(days=6)
+        last_30_start = today - timedelta(days=29)
+        tzinfo = timezone.get_current_timezone()
+
+        users = UserAccount.objects.aggregate(
+            total_users=Count("id"),
+            active_users=Count("id", filter=Q(is_active=True)),
+            inactive_users=Count("id", filter=Q(is_active=False)),
+            venue_managers=Count("managed_venue"),
+        )
+        users["super_admins"] = super_admin_count()
+
+        applications = ComplexManagerRequest.objects.aggregate(
+            total_applications=Count("id"),
+            pending_applications=Count("id", filter=Q(status="pending")),
+            approved_applications=Count("id", filter=Q(status="approved")),
+            rejected_applications=Count("id", filter=Q(status="rejected")),
+        )
+
+        venues = Venue.objects.aggregate(
+            total_venues=Count("id"),
+            active_venues=Count("id", filter=Q(is_active=True)),
+            inactive_venues=Count("id", filter=Q(is_active=False)),
+            verified_venues=Count("id", filter=Q(is_verified=True)),
+            unverified_venues=Count("id", filter=Q(is_verified=False)),
+        )
+
+        pitches = Pitch.objects.aggregate(
+            total_pitches=Count("id"),
+            active_pitches=Count("id", filter=Q(is_active=True)),
+            inactive_pitches=Count("id", filter=Q(is_active=False)),
+        )
+
+        bookings = Booking.objects.aggregate(
+            total_bookings=Count("id"),
+            pending_bookings=Count("id", filter=Q(status="pending")),
+            confirmed_bookings=Count("id", filter=Q(status="confirmed")),
+            cancelled_bookings=Count("id", filter=Q(status="cancelled")),
+            expired_bookings=Count("id", filter=Q(status="expired")),
+        )
+
+        time_based = {
+            **UserAccount.objects.aggregate(
+                users_registered_today=Count(
+                    "id", filter=Q(date_created__date=today)
+                ),
+                users_registered_last_7_days=Count(
+                    "id", filter=Q(date_created__date__range=(last_7_start, today))
+                ),
+                users_registered_last_30_days=Count(
+                    "id", filter=Q(date_created__date__range=(last_30_start, today))
+                ),
+            ),
+            **Booking.objects.aggregate(
+                bookings_created_today=Count("id", filter=Q(created_at__date=today)),
+                bookings_created_last_7_days=Count(
+                    "id", filter=Q(created_at__date__range=(last_7_start, today))
+                ),
+                bookings_created_last_30_days=Count(
+                    "id", filter=Q(created_at__date__range=(last_30_start, today))
+                ),
+            ),
+        }
+
+        payments = Payment.objects.aggregate(
+            successful_payment_records=Count("id", filter=Q(status="success")),
+            failed_payment_records=Count("id", filter=Q(status="failed")),
+            pending_payment_records=Count("id", filter=Q(status="pending")),
+            mock_paid_amount_total=Sum("amount", filter=Q(status="success")),
+        )
+        payments["mock_paid_amount_total"] = (
+            payments["mock_paid_amount_total"] or Decimal("0")
+        )
+        payments.update(
+            verified_revenue=None,
+            refunded_amount_total=None,
+            refunds_supported=False,
+            is_provider_verified=False,
+            data_source="mock_payment_records",
+        )
+
+        stats = {
+            "users": users,
+            "manager_applications": applications,
+            "venues": venues,
+            "pitches": pitches,
+            "bookings": bookings,
+            "time_based": time_based,
+            "booking_trends": {
+                "last_7_days": self._daily_booking_counts(
+                    last_7_start, today, tzinfo
+                ),
+                "last_30_days": self._daily_booking_counts(
+                    last_30_start, today, tzinfo
+                ),
+            },
+            "payments": payments,
+        }
+
+        return Response(serializers.AdminDashboardStatsSerializer(stats).data)
 
 
 class EditUserProfileView(UpdateAPIView):
@@ -508,29 +809,27 @@ class ChangePasswordView(APIView):
             user = request.user
 
             if not user.check_password(serializer.validated_data["old_password"]):
+                logger.warning(
+                    "Password change failed due to incorrect old password",
+                    extra={
+                        "event": "password_change_failed",
+                        "user_id": user.id,
+                    },
+                )
                 return Response(
                     {"detail": "Old password is incorrect"},
                     status=status.HTTP_409_CONFLICT,
                 )
-            
-            logger.warning(
-                "Password Change failed due to incorrect old password",
-                extra={
-                    "event":"password_change_faild",
-                    "user_id":user.id
-                }
-            )
 
             user.set_password(serializer.validated_data["new_password"])
-            user.save()
+            user.save(update_fields=["password"])
 
             logger.info(
-                "Password Changed Successfully",
+                "Password changed successfully",
                 extra={
-                    "event":"password_changed",
-                    "user_id":user.id,
-                    "phone_number": str(user.phone_number)
-                }
+                    "event": "password_changed",
+                    "user_id": user.id,
+                },
             )
 
             return Response(
@@ -557,21 +856,23 @@ class RemoveAdminUserView(CreateAPIView):
             request=serializers.RemoveAdminUserSerializer
     )
     def create(self, request, *args, **kwargs):
-        serializer = self.get_serializer(data=request.data)
+        serializer = self.get_serializer(
+            data=request.data, context={"request": request}
+        )
 
         serializer.is_valid(raise_exception=True)
 
+        target_user = serializer.validated_data["phone_number"]
         user = serializer.save()
 
-        logger.warning(
-            "SuperAdmin role removed",
-            extra={
-                "event": "remove_superadmin",
-                "performed_by": request.user.id,
-                "target_user_id": user.id,
-                "target_phone": str(user.phone_number),
-                }
-            )
+        log_admin_user_action(
+            request,
+            event="remove_superadmin",
+            action="remove_superadmin",
+            target_user_id=user.id,
+            previous_value=True,
+            new_value=False,
+        )
 
         return Response(
             {
@@ -602,10 +903,34 @@ class ReviewUserManagerRequestView(UpdateAPIView):
             request=serializers.ReviewUserManagerRequestSerializer
     )
     def update(self, request, *args, **kwargs):
-        instance = self.get_object()
-        serializer = self.get_serializer(instance, data=request.data, partial=True)
-        serializer.is_valid(raise_exception=True)
-        serializer.save()
+        # DRF passes partial=True here for PATCH. This endpoint has always
+        # behaved as a partial update, so consume the kwarg and keep that
+        # contract for both PUT and PATCH.
+        kwargs.pop("partial", None)
+
+        with transaction.atomic():
+            instance = get_object_or_404(
+                ComplexManagerRequest.objects.select_for_update().select_related("user"),
+                pk=kwargs.get(self.lookup_field),
+            )
+            self.check_object_permissions(request, instance)
+
+            previous_status = instance.status
+            serializer = self.get_serializer(instance, data=request.data, partial=True)
+            serializer.is_valid(raise_exception=True)
+            application = serializer.save()
+
+        logger.info(
+            "Manager application reviewed",
+            extra={
+                "event": "review_manager_application",
+                "application_id": application.id,
+                "admin_id": request.user.id,
+                "previous_status": previous_status,
+                "new_status": application.status,
+                "timestamp": application.reviewed_at.isoformat(),
+            },
+        )
 
         return Response(
             {"message":"Request reviewed successfully"}
@@ -614,7 +939,17 @@ class ReviewUserManagerRequestView(UpdateAPIView):
 
 
 
-@method_decorator(cache_page(60 * 15), name="dispatch")
+class ManagerRequestDetailView(RetrieveAPIView):
+    """Retrieve a single complex manager application for SuperAdmins."""
+
+    permission_classes = [IsSuperAdmin]
+    throttle_classes = [UserListThrottle]
+    serializer_class = serializers.ManagerRequestDetailSerializer
+    queryset = ComplexManagerRequest.objects.select_related(
+        "user__profile", "reviewed_by__profile"
+    )
+
+
 class ListUserRequestManagerView(ListAPIView):
     """
         api will return a list of users request whoam want to be a complex manager for admin

@@ -20,6 +20,11 @@ urlpatterns = [
     ),
     path("user/list/", views.UserListView.as_view(), name="list_user"),
     path("user/me/", views.DetailUserAccount.as_view(), name="get_user"),
+    path(
+        "user/dashboard/stats/",
+        views.DashboardStatsView.as_view(),
+        name="user-dashboard-stats",
+    ),
     path("user/update/", views.EditUserProfileView.as_view(), name="update_user"),
     path("user/logout/", views.LogOutView.as_view(), name="logout_user"),
     path(
@@ -32,6 +37,16 @@ urlpatterns = [
         views.RemoveAdminUserView.as_view(),
         name="remove_user_admin",
     ),
+    path(
+        "admin/users/<int:pk>/",
+        views.AdminUserDetailView.as_view(),
+        name="admin-user-detail",
+    ),
+    path(
+        "admin/users/<int:pk>/status/",
+        views.AdminUserStatusView.as_view(),
+        name="admin-user-status",
+    ),
 
     path(
         "admin/requests/<int:pk>/review/",
@@ -40,8 +55,19 @@ urlpatterns = [
     ),
 
     path(
+        "admin/requests/<int:pk>/",
+        views.ManagerRequestDetailView.as_view(),
+        name="admin-request-detail"
+    ),
+
+    path(
         "admin/list/requests/",
         views.ListUserRequestManagerView.as_view(),
         name="admin-list-request"
-    )
+    ),
+    path(
+        "admin/dashboard/stats/",
+        views.AdminDashboardStatsView.as_view(),
+        name="admin-dashboard-stats"
+    ),
 ]
