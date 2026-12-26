@@ -10,6 +10,7 @@ import {
 } from 'lucide-react'
 import { useParams } from 'react-router-dom'
 
+import { AvailabilitySection } from '../components/availability/AvailabilitySection'
 import { DiscoveryImage } from '../components/discovery/DiscoveryImage'
 import { DiscoveryPageLayout } from '../components/discovery/DiscoveryPageLayout'
 import { DiscoveryErrorState } from '../components/discovery/DiscoveryStates'
@@ -125,6 +126,8 @@ function PitchContent({ pitch }: { pitch: CustomerPitchDetail }) {
           value={pitch.weekend_price ? formatAmount(pitch.weekend_price) : 'Same as weekday'}
         />
       </section>
+
+      <AvailabilitySection pitchId={pitch.id} pitchName={pitch.pitch_name} />
 
       {amenities.length > 0 ? (
         <section className="rounded-3xl border border-ink/10 bg-white/70 p-5 sm:p-6">
